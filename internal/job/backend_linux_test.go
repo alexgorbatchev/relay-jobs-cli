@@ -4,8 +4,10 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func nativeManagerError() error {
@@ -60,5 +62,53 @@ func TestSystemdLifecycle(t *testing.T) {
 	rec, err = w.Status(ctx, lost.ID)
 	if err != nil || rec.State != "lost" {
 		t.Fatalf("%+v %v", rec, err)
+	}
+}
+
+func TestStatusDuringStartDoesNotLoseTheJob(t *testing.T) {
+	nativeManager(t)
+	ctx := context.Background()
+	launcher, err := exec.LookPath("systemd-run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	entered := filepath.Join(bin, "entered")
+	script := "#!/bin/sh\n: > '" + entered + "'\nsleep 1.5\nexec '" + launcher + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "systemd-run"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	w := worker(t, 1)
+	r := request(t, "sh", "-c", "printf ran")
+	started := make(chan error, 1)
+	if _, err := w.Prepare(r); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_, err := w.Start(ctx, r.ID)
+		started <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(entered); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the launcher did not run")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	rec, err := w.Status(ctx, r.ID)
+	if err != nil || rec.State == "lost" {
+		t.Fatalf("status during start: %+v %v", rec, err)
+	}
+	if err := <-started; err != nil {
+		t.Fatal(err)
+	}
+	rec = wait(t, func() (Record, error) { return w.Status(ctx, r.ID) }, "succeeded", "lost")
+	b, _ := os.ReadFile(w.Store.Path(r.ID, "stdout"))
+	if rec.State != "succeeded" || string(b) != "ran" {
+		t.Fatalf("%+v %q", rec, b)
 	}
 }

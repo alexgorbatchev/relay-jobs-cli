@@ -231,6 +231,17 @@ func (w *Worker) Status(ctx context.Context, id string) (Record, error) {
 	if r.Terminal() {
 		return r, nil
 	}
+	// Start holds this lock from recording the state until its unit exists, so only an answer given under it is final.
+	active, err = executionActive(ctx, w.Store, id)
+	if ctx.Err() != nil {
+		return r, ctx.Err()
+	}
+	if err != nil {
+		return r, fmt.Errorf("query execution unit: %w", err)
+	}
+	if active {
+		return r, nil
+	}
 	if r.State == stateCanceling {
 		r.State = stateCanceled
 		r.ExitCode = 130
