@@ -4,7 +4,7 @@ description: Use when submitting remote commands, configuring workers, inspectin
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-22 22:15
-  last_modified: 2026-11-22 14:18
+  last_modified: 2026-11-29 10:30
   status: current
 ---
 
@@ -115,7 +115,7 @@ Submit and inspect durable jobs.
 
 ## `relay-jobs job exec -- <command...>`
 
-Submit literal executable arguments after `--`. Generate an ID before submission and print `job: <id>` to stderr. Keep this ID if any reply is lost. Default strict mode fails when all eligible workers are unreachable. A command's nonzero exit code never triggers fallback. After a start request, recover that ID rather than replaying elsewhere.
+Submit literal executable arguments after `--`. Generate an ID before submission and print `job: <id>` to stderr. Keep this ID if any reply is lost. When the client cannot connect to the coordinator socket, it reports the coordinator unavailable and that the job was not submitted. Default strict mode fails when all eligible workers are unreachable. A command's nonzero exit code never triggers fallback. After a start request, recover that ID rather than replaying elsewhere.
 
 | Flag | Type | Default | Purpose |
 | --- | --- | --- | --- |
@@ -159,7 +159,7 @@ List the coordinator's durable receipts, newest submission first, with ID ascend
 
 ## `relay-jobs job status <id>`
 
-Print the coordinator's durable receipt as labeled text, or JSON in agent mode, with `id`, `state`, `worker`, `duration`, `exit_code`, optional `error`, and `logs_expired: true` after cleanup. Duration includes queueing, synchronization, and execution from coordinator submission until the terminal receipt update, or until the query for active jobs. It is a Go duration string rounded to milliseconds. Job list returns an array of these objects. A worker outage after submission keeps the job pending reconciliation, with an explanatory error; it is not safe to start another copy. `lost` means the execution unit disappeared without a completion receipt. Repair the worker connection and recheck before manually deciding to submit a new ID.
+Print the coordinator's durable receipt as labeled text, or JSON in agent mode, with `id`, `state`, `worker`, `duration`, `exit_code`, optional `error`, and `logs_expired: true` after cleanup. Duration includes queueing, synchronization, and execution from coordinator submission until the terminal receipt update, or until the query for active jobs. It is a Go duration string rounded to milliseconds. Job list returns an array of these objects. A worker outage after submission keeps the job pending reconciliation, with an explanatory error; it is not safe to start another copy. `lost` means the execution unit disappeared without a completion receipt. Repair the worker connection and recheck before manually deciding to submit a new ID. An ID the coordinator never recorded reports `job <id> not found`.
 
 ## `relay-jobs job logs <id>`
 
