@@ -1,20 +1,39 @@
----
-created_on: 2026-10-25 05:51
-last_modified: 2026-11-01 09:51
-status: current
----
-
 # relay-jobs-cli
 
 Generic Linux/macOS batch runner. Executable: `relay-jobs`.
 
-## Development
+## Shared policy
 
-- Use Go 1.27.3+, OpenSSH, rsync 3.0.0+ and just. On macOS install Homebrew `rsync`; the bundled openrsync lacks `--protect-args`. `just setup` downloads module dependencies; it does not install system packages.
-- `just build` writes `bin/relay-jobs`; `just run` and `just run-ai` invoke the CLI.
-- `just check` runs module hygiene, vet and race-enabled tests, enforcing 90% combined statement coverage. Change behavioral tests whenever behavior changes. Use real temporary files, sockets and native supervisors.
-- Linux lifecycle tests require an active systemd user manager. macOS native tests require the launchd user domain. Gate backend-agnostic integration tests on the native manager (systemd on Linux, launchd on macOS), not on systemd alone. Keep platform-only code and tests in `_linux`/`_darwin` files so `just check` meets 90% coverage on both platforms. CI verifies the Linux manager before testing. Permission tests skip when running as root.
+Load the `programming` skill before changing code, tests, recipes, CI, the usage skill, releases, or Git branches, and follow the references it selects:
+
+- Testing and coverage: which checks to run, when to run them, coverage targets, and recorded durations.
+- Go conventions, Go justfile, and task automation: code, recipes, and formatting.
+- CLI best practices and the Go CLI guide: commands, help, output modes, and the usage skill.
+- Git integration: landing and publishing commits.
+- Release policy and Go CI and releases: notes, tags, authorization, and publication.
+
+Load `docs-writer` before changing README.md or this file, and `prompt-writer` as well for this file. The sections below add this repository's commands, contracts, and limits. If a skill is unavailable, follow these sections, suspend only decisions that need it, and report which one was missing.
+
+## Commands
+
+The CLI is the primary deliverable, so `run` and `run-ai` invoke it.
+
+- `just setup`: download module dependencies. It does not install system packages. Development needs Go 1.27.3+, OpenSSH, rsync 3.0.0+, and just. On macOS install Homebrew `rsync`; the bundled openrsync lacks `--protect-args`.
+- `just run <args>` and `just run-ai <args>`: run from source in human or agent mode.
+- `just build`: write `bin/relay-jobs`. `just build-macos`: cross-compile the macOS amd64 binary and the `internal/job` test binary into `bin/`.
+- `just fmt`: rewrite source with `go fmt`.
+- `just lint` (alias `vet`): `go mod tidy -diff` and `go vet`.
+- `just test`: run every package with the race detector.
+- `just check`: run `lint`, then every package with the race detector, and require 90% statement coverage combined across all packages. It does not check formatting or measure each package's line and function coverage.
+
+## Tests
+
+- Run one test while developing: `GOWORK=off go test -count=1 -race ./internal/job -run '^TestName$'`, with the package and test that cover the change.
+- Besides Go imports, select tests by these inputs: `cmd/relay-jobs` tests parse every non-test Go file in the repository and read `skills/relay-jobs/SKILL.md`; `internal/job` tests build and run `cmd/relay-jobs`. A non-test Go change therefore selects its own package, `cmd/relay-jobs`, and `internal/job`; a usage-skill change selects `cmd/relay-jobs`; a test-only change selects its own package. No test reads README.md, this file, `docs/`, or `examples/`.
+- Use real temporary files, sockets, and native supervisors.
+- Linux lifecycle tests require an active systemd user manager. macOS native tests require the launchd user domain. Gate backend-agnostic integration tests on the native manager (systemd on Linux, launchd on macOS), not on systemd alone. Keep platform-only code and tests in `_linux`/`_darwin` files so `just check` meets 90% coverage on both platforms. Permission tests skip when running as root.
 - Real SSH tests use `RELAY_JOBS_SSH_TEST_HOST` and `RELAY_JOBS_SSH_TEST_SOCKET`; point them at an isolated matching worker. Cross-compiled tests accept `RELAY_JOBS_TEST_BINARY`.
+- CI runs on `main`, pull requests, and version tags, on Linux and macOS. It verifies the Linux user manager before testing, and enforces the coverage minimum on Linux only.
 
 ## Contracts
 
@@ -35,13 +54,13 @@ Generic Linux/macOS batch runner. Executable: `relay-jobs`.
 
 ## CLI and documentation
 
-- Use Cobra with `github.com/alexgorbatchev/cobra-help-tree/v4`, positional-argument metadata, human help wrapped to the terminal width (80-column fallback) and never truncated, compact agent help, and raw `--version` output.
-- Canonical usage skill: `skills/relay-jobs/SKILL.md`. `HelpOptions.Skill` (`skillSource` in `cmd/relay-jobs/help.go`) makes cobra-help-tree add the `skill` command, which prints the GitHub installation command and URL identically in both modes, offline, and opens every agent help screen with the skill alert; cobra-help-tree detects agent mode for help screens itself. Do not hand-roll the skill command or alert. Never embed or duplicate the skill.
-- Update the usage skill in the same change as any command, argument, flag, default, environment variable, TOML field, output, or side-effect change; `cobrahelptree.SkillOmissions` tests fail on undocumented commands, flags, types, and defaults. Update README, examples and tests in the same change too, and update documentation timestamps.
+- Implement commands with Cobra and `github.com/alexgorbatchev/cobra-help-tree/v4`, and document positional arguments in `techCatalog`. Human help falls back to 80 columns when the terminal width is unknown.
+- Canonical usage skill: `skills/relay-jobs/SKILL.md`. `HelpOptions.Skill` (`skillSource` in `cmd/relay-jobs/help.go`) makes cobra-help-tree add the `skill` command, which prints the GitHub installation command and URL identically in both modes, offline, and opens every agent help screen with the skill alert; cobra-help-tree detects agent mode for help screens itself. Do not hand-roll the skill command or alert.
+- Update the usage skill in the same change as any command, argument, flag, default, environment variable, TOML field, output, or side-effect change, update its `last_modified`, and verify it against the implementation and pinned dependencies; `cobrahelptree.SkillOmissions` tests fail on undocumented commands, flags, types, and defaults. Update README, examples, and tests in the same change too.
 - Help states effective defaults. Fixed-role commands register their role's `job.DefaultPaths`; runtime-resolved values (`--socket`, `service install` paths) register empty defaults and describe the resolution in usage, including the TOML key that supplies it. Declare every environment variable the CLI reads in `techCatalog` `Env`; tests compare help with `configure` and scan sources for reads.
 - Only config/socket are global; state/cache belong to serve/install commands and worker-timeout to coordinator serve, worker list, and coordinator installation. Reject irrelevant role-specific installation flags.
 - Human job receipts use labeled text; worker listings use go-pretty tables with Status and occupied/total Slots. Unknown health and unassessed workspace warmth display as `—`. Agent mode uses JSON. Job list reads coordinator receipts newest first, with ID tie-breaking. Receipt duration includes queueing, synchronization, and execution through terminal update or the current query.
-- Preserve home-directory folding in displayed paths. Keep subprocess and stored paths absolute.
+- Fold home directories in displayed paths through `internal/display`. Keep subprocess and stored paths absolute.
 
 ## Releases
 
