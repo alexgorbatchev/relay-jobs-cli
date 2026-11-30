@@ -189,6 +189,14 @@ func (w *Worker) Start(ctx context.Context, id string) (Record, error) {
 // executionProbeTimeout bounds the native query made while a job lock is held.
 var executionProbeTimeout = 5 * time.Second
 
+// probeError names a probe's deadline, which a killed native command reports only as a signal.
+func probeError(probe context.Context, err error) error {
+	if probe.Err() != nil {
+		return errors.Join(probe.Err(), err)
+	}
+	return err
+}
+
 func (w *Worker) Status(ctx context.Context, id string) (Record, error) {
 	r, err := w.Store.Get(id)
 	if err != nil {
@@ -244,13 +252,13 @@ func (w *Worker) Status(ctx context.Context, id string) (Record, error) {
 		return r, ctx.Err()
 	}
 	if err != nil {
-		return r, fmt.Errorf("query execution unit: %w", err)
+		return r, fmt.Errorf("query execution unit: %w", probeError(probe, err))
 	}
 	if active {
 		return r, nil
 	}
 	if err = reapExecution(probe, w.Store, id); err != nil {
-		return r, fmt.Errorf("stop orphaned command: %w", err)
+		return r, fmt.Errorf("stop orphaned command: %w", probeError(probe, err))
 	}
 	if r.State == stateCanceling {
 		r.State = stateCanceled

@@ -2,10 +2,12 @@ package job
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -100,42 +102,59 @@ func touch(t *testing.T, path string) {
 
 func TestStatusDuringStartDoesNotLoseTheJob(t *testing.T) {
 	nativeManager(t)
-	ctx := context.Background()
 	dir := t.TempDir()
-	entered, probed, release := filepath.Join(dir, "entered"), filepath.Join(dir, "probed"), filepath.Join(dir, "release")
-	nativeShim(t, dir, "systemd-run", ": > '"+entered+"'\nwhile [ ! -e '"+release+"' ]; do sleep 0.02; done\nexec \"$REAL\" \"$@\"\n")
-	nativeShim(t, dir, "systemctl", "\"$REAL\" \"$@\"\nstatus=$?\nif [ \"$2\" = show ]; then : > '"+probed+"'; fi\nexit $status\n")
+	entered, probes := filepath.Join(dir, "entered"), filepath.Join(dir, "probes")
+	launch, work := filepath.Join(dir, "launch"), filepath.Join(dir, "work")
+	nativeShim(t, dir, "systemd-run", ": > '"+entered+"'\nwhile [ ! -e '"+launch+"' ]; do sleep 0.02; done\nexec \"$REAL\" \"$@\"\n")
+	nativeShim(t, dir, "systemctl", "\"$REAL\" \"$@\"\nstatus=$?\nif [ \"$2\" = show ]; then printf x >> '"+probes+"'; fi\nexit $status\n")
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	w := worker(t, 1)
-	r := request(t, "sh", "-c", "printf ran")
+	// The workload outlives the status answer, so a terminal receipt cannot stand in for the query under the lock.
+	r := request(t, "sh", "-c", "while [ ! -e '"+work+"' ]; do sleep 0.02; done; printf ran")
 	if _, err := w.Prepare(r); err != nil {
 		t.Fatal(err)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	var running sync.WaitGroup
+	t.Cleanup(func() {
+		touch(t, launch)
+		touch(t, work)
+		running.Wait()
+		cancel()
+	})
 	started := make(chan error, 1)
+	running.Add(1)
 	go func() {
+		defer running.Done()
 		_, err := w.Start(ctx, r.ID)
 		started <- err
 	}()
-	t.Cleanup(func() { touch(t, release) })
 	awaitFile(t, entered)
 	type answer struct {
 		rec Record
 		err error
 	}
 	answered := make(chan answer, 1)
+	running.Add(1)
 	go func() {
+		defer running.Done()
 		rec, err := w.Status(ctx, r.ID)
 		answered <- answer{rec, err}
 	}()
 	// The launcher is held until the first query has seen no unit, so the status waits for the job lock on a stale answer.
-	awaitFile(t, probed)
-	touch(t, release)
+	awaitFile(t, probes)
+	touch(t, launch)
 	if err := <-started; err != nil {
 		t.Fatal(err)
 	}
-	if got := <-answered; got.err != nil || got.rec.State == stateLost {
+	got := <-answered
+	if got.err != nil || got.rec.State == stateLost || got.rec.Terminal() {
 		t.Fatalf("status during start: %+v %v", got.rec, got.err)
 	}
+	if seen, err := os.ReadFile(probes); err != nil || len(seen) < 2 {
+		t.Fatalf("the status made %d queries: %v", len(seen), err)
+	}
+	touch(t, work)
 	rec := wait(t, func() (Record, error) { return w.Status(ctx, r.ID) }, "succeeded", "lost")
 	b, _ := os.ReadFile(w.Store.Path(r.ID, "stdout"))
 	if rec.State != "succeeded" || string(b) != "ran" {
@@ -147,8 +166,8 @@ func TestSlowNativeQueryUnderLockDoesNotHoldTheJob(t *testing.T) {
 	nativeManager(t)
 	ctx := context.Background()
 	dir := t.TempDir()
-	count := filepath.Join(dir, "count")
-	nativeShim(t, dir, "systemctl", "if [ \"$2\" = show ] && [ -e '"+count+"' ]; then exec sleep 30; fi\n\"$REAL\" \"$@\"\nstatus=$?\nif [ \"$2\" = show ]; then : > '"+count+"'; fi\nexit $status\n")
+	count, slow := filepath.Join(dir, "count"), filepath.Join(dir, "slow")
+	nativeShim(t, dir, "systemctl", "if [ \"$2\" = show ] && [ -e '"+count+"' ]; then : > '"+slow+"'; exec sleep 30; fi\n\"$REAL\" \"$@\"\nstatus=$?\nif [ \"$2\" = show ]; then : > '"+count+"'; fi\nexit $status\n")
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	probe := executionProbeTimeout
 	executionProbeTimeout = 300 * time.Millisecond
@@ -166,8 +185,14 @@ func TestSlowNativeQueryUnderLockDoesNotHoldTheJob(t *testing.T) {
 	}
 	began := time.Now()
 	got, err := w.Status(ctx, r.ID)
-	if err == nil || !strings.Contains(err.Error(), "query execution unit") || got.State == stateLost {
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "query execution unit") || got.State != stateRunning {
 		t.Fatalf("slow query: %+v %v", got, err)
+	}
+	if _, err := os.Stat(slow); err != nil {
+		t.Fatalf("the second query was not reached: %v", err)
+	}
+	if kept, err := w.Store.Get(r.ID); err != nil || kept.State != stateRunning {
+		t.Fatalf("receipt after a slow query: %+v %v", kept, err)
 	}
 	if elapsed := time.Since(began); elapsed > 10*time.Second {
 		t.Fatalf("the query held the job lock for %s", elapsed)
