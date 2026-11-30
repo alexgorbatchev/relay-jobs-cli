@@ -30,12 +30,14 @@ func startExecution(ctx context.Context, binary string, s Store, id string) ([]b
 
 func executionActive(ctx context.Context, _ Store, id string) (bool, error) {
 	state, err := launchd.Inspect(ctx, Unit(id))
-	if err != nil || state.Active {
-		return state.Active, err
-	}
-	// A killed execution supervisor cannot leave its independently supervised command running.
-	_, err = launchd.Stop(ctx, commandUnit(id))
-	return false, err
+	return state.Active, err
+}
+
+// A killed execution supervisor cannot leave its independently supervised command running. Call it only after a
+// supervisor was found missing while the job lock was held: an earlier answer can predate the supervisor's start.
+func reapExecution(ctx context.Context, _ Store, id string) error {
+	_, err := launchd.Stop(ctx, commandUnit(id))
+	return err
 }
 
 func stopExecution(ctx context.Context, s Store, id string) ([]byte, error) {

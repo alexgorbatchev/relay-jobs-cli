@@ -185,6 +185,10 @@ func (w *Worker) Start(ctx context.Context, id string) (Record, error) {
 	}
 	return r, nil
 }
+
+// executionProbeTimeout bounds the native query made while a job lock is held.
+var executionProbeTimeout = 5 * time.Second
+
 func (w *Worker) Status(ctx context.Context, id string) (Record, error) {
 	r, err := w.Store.Get(id)
 	if err != nil {
@@ -232,7 +236,10 @@ func (w *Worker) Status(ctx context.Context, id string) (Record, error) {
 		return r, nil
 	}
 	// Start holds this lock from recording the state until its unit exists, so only an answer given under it is final.
-	active, err = executionActive(ctx, w.Store, id)
+	// The lock also serves cancellation and receipts, so a slow native manager ends this query with an error instead.
+	probe, stopProbe := context.WithTimeout(ctx, executionProbeTimeout)
+	defer stopProbe()
+	active, err = executionActive(probe, w.Store, id)
 	if ctx.Err() != nil {
 		return r, ctx.Err()
 	}
@@ -241,6 +248,9 @@ func (w *Worker) Status(ctx context.Context, id string) (Record, error) {
 	}
 	if active {
 		return r, nil
+	}
+	if err = reapExecution(probe, w.Store, id); err != nil {
+		return r, fmt.Errorf("stop orphaned command: %w", err)
 	}
 	if r.State == stateCanceling {
 		r.State = stateCanceled

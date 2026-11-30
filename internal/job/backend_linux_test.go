@@ -65,50 +65,116 @@ func TestSystemdLifecycle(t *testing.T) {
 	}
 }
 
-func TestStatusDuringStartDoesNotLoseTheJob(t *testing.T) {
-	nativeManager(t)
-	ctx := context.Background()
-	launcher, err := exec.LookPath("systemd-run")
+// nativeShim puts a script named after a native tool first on PATH. It runs the real tool as $REAL.
+func nativeShim(t *testing.T, dir, name, script string) {
+	t.Helper()
+	real, err := exec.LookPath(name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	bin := t.TempDir()
-	entered := filepath.Join(bin, "entered")
-	script := "#!/bin/sh\n: > '" + entered + "'\nsleep 1.5\nexec '" + launcher + "' \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(bin, "systemd-run"), []byte(script), 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\nREAL='"+real+"'\n"+script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func awaitFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s did not appear", path)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func touch(t *testing.T, path string) {
+	t.Helper()
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStatusDuringStartDoesNotLoseTheJob(t *testing.T) {
+	nativeManager(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	entered, probed, release := filepath.Join(dir, "entered"), filepath.Join(dir, "probed"), filepath.Join(dir, "release")
+	nativeShim(t, dir, "systemd-run", ": > '"+entered+"'\nwhile [ ! -e '"+release+"' ]; do sleep 0.02; done\nexec \"$REAL\" \"$@\"\n")
+	nativeShim(t, dir, "systemctl", "\"$REAL\" \"$@\"\nstatus=$?\nif [ \"$2\" = show ]; then : > '"+probed+"'; fi\nexit $status\n")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	w := worker(t, 1)
 	r := request(t, "sh", "-c", "printf ran")
-	started := make(chan error, 1)
 	if _, err := w.Prepare(r); err != nil {
 		t.Fatal(err)
 	}
+	started := make(chan error, 1)
 	go func() {
 		_, err := w.Start(ctx, r.ID)
 		started <- err
 	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := os.Stat(entered); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the launcher did not run")
-		}
-		time.Sleep(10 * time.Millisecond)
+	t.Cleanup(func() { touch(t, release) })
+	awaitFile(t, entered)
+	type answer struct {
+		rec Record
+		err error
 	}
-	rec, err := w.Status(ctx, r.ID)
-	if err != nil || rec.State == "lost" {
-		t.Fatalf("status during start: %+v %v", rec, err)
-	}
+	answered := make(chan answer, 1)
+	go func() {
+		rec, err := w.Status(ctx, r.ID)
+		answered <- answer{rec, err}
+	}()
+	// The launcher is held until the first query has seen no unit, so the status waits for the job lock on a stale answer.
+	awaitFile(t, probed)
+	touch(t, release)
 	if err := <-started; err != nil {
 		t.Fatal(err)
 	}
-	rec = wait(t, func() (Record, error) { return w.Status(ctx, r.ID) }, "succeeded", "lost")
+	if got := <-answered; got.err != nil || got.rec.State == stateLost {
+		t.Fatalf("status during start: %+v %v", got.rec, got.err)
+	}
+	rec := wait(t, func() (Record, error) { return w.Status(ctx, r.ID) }, "succeeded", "lost")
 	b, _ := os.ReadFile(w.Store.Path(r.ID, "stdout"))
 	if rec.State != "succeeded" || string(b) != "ran" {
 		t.Fatalf("%+v %q", rec, b)
 	}
+}
+
+func TestSlowNativeQueryUnderLockDoesNotHoldTheJob(t *testing.T) {
+	nativeManager(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	count := filepath.Join(dir, "count")
+	nativeShim(t, dir, "systemctl", "if [ \"$2\" = show ] && [ -e '"+count+"' ]; then exec sleep 30; fi\n\"$REAL\" \"$@\"\nstatus=$?\nif [ \"$2\" = show ]; then : > '"+count+"'; fi\nexit $status\n")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	probe := executionProbeTimeout
+	executionProbeTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { executionProbeTimeout = probe })
+	w := worker(t, 1)
+	t.Cleanup(func() { os.Remove(count) })
+	r := request(t, "true")
+	rec, err := w.Prepare(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.State = stateRunning
+	if err := w.Store.Put(rec); err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	got, err := w.Status(ctx, r.ID)
+	if err == nil || !strings.Contains(err.Error(), "query execution unit") || got.State == stateLost {
+		t.Fatalf("slow query: %+v %v", got, err)
+	}
+	if elapsed := time.Since(began); elapsed > 10*time.Second {
+		t.Fatalf("the query held the job lock for %s", elapsed)
+	}
+	lock, err := recordLock(w.Store.Path(r.ID, "job.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock.Close()
 }

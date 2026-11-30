@@ -72,6 +72,9 @@ func executionActive(ctx context.Context, _ Store, id string) (bool, error) {
 	return strings.Contains(active, "ActiveState=active\n") || strings.Contains(active, "ActiveState=activating\n") || strings.Contains(active, "ActiveState=deactivating\n"), err
 }
 
+// systemd stops the command with its unit's control group.
+func reapExecution(context.Context, Store, string) error { return nil }
+
 func stopExecution(ctx context.Context, _ Store, id string) ([]byte, error) {
 	return exec.CommandContext(ctx, "systemctl", "--user", "stop", Unit(id)).CombinedOutput()
 }
