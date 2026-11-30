@@ -10,7 +10,7 @@ Load the `programming` skill before changing code, tests, recipes, CI, the usage
 - Go conventions, Go justfile, and task automation: code, recipes, and formatting.
 - CLI best practices and the Go CLI guide: commands, help, output modes, and the usage skill.
 - Git integration: landing and publishing commits.
-- Release policy and Go CI and releases: notes, tags, authorization, and publication.
+- Release policy and Go CI and releases: notes, tags, and publication, within [Publication limits](#publication-limits).
 
 Load `docs-writer` before changing README.md or this file, and `prompt-writer` as well for this file. The sections below add this repository's commands, contracts, and limits. If a skill is unavailable, follow these sections, suspend only decisions that need it, and report which one was missing.
 
@@ -71,5 +71,6 @@ The CLI is the primary deliverable, so `run` and `run-ai` invoke it.
 
 ## Publication limits
 
+- Publishing a release requires explicit user authorization for that release. This is stricter than the shared release policy and takes precedence over it.
 - Keep binaries, caches, coverage, job state, credentials, and environment files out of Git.
 - This repository is public. Never publish private internal domains, host identities, network addresses, or source history. Use generic examples and a fresh repository history.
