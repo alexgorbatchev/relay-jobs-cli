@@ -191,8 +191,8 @@ var executionProbeTimeout = 5 * time.Second
 
 // probeError names a probe's deadline, which a killed native command reports only as a signal.
 func probeError(probe context.Context, err error) error {
-	if probe.Err() != nil {
-		return errors.Join(probe.Err(), err)
+	if cause := probe.Err(); cause != nil && !errors.Is(err, cause) {
+		return errors.Join(cause, err)
 	}
 	return err
 }

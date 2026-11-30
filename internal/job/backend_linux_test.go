@@ -105,8 +105,9 @@ func TestStatusDuringStartDoesNotLoseTheJob(t *testing.T) {
 	dir := t.TempDir()
 	entered, probes := filepath.Join(dir, "entered"), filepath.Join(dir, "probes")
 	launch, work := filepath.Join(dir, "launch"), filepath.Join(dir, "work")
+	second, query := filepath.Join(dir, "second"), filepath.Join(dir, "query")
 	nativeShim(t, dir, "systemd-run", ": > '"+entered+"'\nwhile [ ! -e '"+launch+"' ]; do sleep 0.02; done\nexec \"$REAL\" \"$@\"\n")
-	nativeShim(t, dir, "systemctl", "\"$REAL\" \"$@\"\nstatus=$?\nif [ \"$2\" = show ]; then printf x >> '"+probes+"'; fi\nexit $status\n")
+	nativeShim(t, dir, "systemctl", "if [ \"$2\" = show ] && [ -e '"+probes+"' ] && [ ! -e '"+query+"' ]; then\n: > '"+second+"'\nwhile [ ! -e '"+query+"' ]; do sleep 0.02; done\nfi\n\"$REAL\" \"$@\"\nstatus=$?\nif [ \"$2\" = show ]; then printf x >> '"+probes+"'; fi\nexit $status\n")
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	w := worker(t, 1)
 	// The workload outlives the status answer, so a terminal receipt cannot stand in for the query under the lock.
@@ -117,10 +118,17 @@ func TestStatusDuringStartDoesNotLoseTheJob(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	var running sync.WaitGroup
 	t.Cleanup(func() {
-		touch(t, launch)
-		touch(t, work)
+		for _, release := range []string{launch, work, query} {
+			if err := os.WriteFile(release, nil, 0600); err != nil {
+				t.Errorf("release %s: %v", release, err)
+			}
+		}
 		running.Wait()
 		cancel()
+		// A lost receipt makes the generic cleanup leave a running unit alone.
+		if out, err := exec.Command("systemctl", "--user", "stop", Unit(r.ID)).CombinedOutput(); err != nil && !strings.Contains(string(out), "not loaded") {
+			t.Logf("stop %s: %v: %s", Unit(r.ID), err, out)
+		}
 	})
 	started := make(chan error, 1)
 	running.Add(1)
@@ -147,6 +155,16 @@ func TestStatusDuringStartDoesNotLoseTheJob(t *testing.T) {
 	if err := <-started; err != nil {
 		t.Fatal(err)
 	}
+	// Start has released the job lock, so the second query runs while the status holds it. The workload is held, so
+	// the supervisor that waits for the lock cannot be its holder.
+	awaitFile(t, second)
+	if lock, err := Lock(w.Store.Path(r.ID, "job.lock")); err == nil || !lockBusy(err) {
+		if lock != nil {
+			lock.Close()
+		}
+		t.Fatalf("the job lock is free during the second query: %v", err)
+	}
+	touch(t, query)
 	got := <-answered
 	if got.err != nil || got.rec.State == stateLost || got.rec.Terminal() {
 		t.Fatalf("status during start: %+v %v", got.rec, got.err)
@@ -184,6 +202,10 @@ func TestSlowNativeQueryUnderLockDoesNotHoldTheJob(t *testing.T) {
 		t.Fatal(err)
 	}
 	began := time.Now()
+	receipt, err := os.ReadFile(w.Store.Path(r.ID, "record.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	got, err := w.Status(ctx, r.ID)
 	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "query execution unit") || got.State != stateRunning {
 		t.Fatalf("slow query: %+v %v", got, err)
@@ -191,8 +213,8 @@ func TestSlowNativeQueryUnderLockDoesNotHoldTheJob(t *testing.T) {
 	if _, err := os.Stat(slow); err != nil {
 		t.Fatalf("the second query was not reached: %v", err)
 	}
-	if kept, err := w.Store.Get(r.ID); err != nil || kept.State != stateRunning {
-		t.Fatalf("receipt after a slow query: %+v %v", kept, err)
+	if kept, err := os.ReadFile(w.Store.Path(r.ID, "record.json")); err != nil || string(kept) != string(receipt) {
+		t.Fatalf("receipt after a slow query: %s %v", kept, err)
 	}
 	if elapsed := time.Since(began); elapsed > 10*time.Second {
 		t.Fatalf("the query held the job lock for %s", elapsed)
