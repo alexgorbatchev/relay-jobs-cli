@@ -292,6 +292,10 @@ func TestCLIJobWorkflow(t *testing.T) {
 			t.Errorf("unexpected success: %v", args)
 		}
 	}
+	unknown := job.NewID()
+	if _, stderr, code = execute(ctx, "--socket", socket, "job", "status", unknown); code != 1 || !strings.Contains(stderr, "job "+unknown+" not found") || strings.Contains(stderr, "record.json") {
+		t.Fatalf("unknown job status: %d %q", code, stderr)
+	}
 }
 
 // stopExecutions cancels a failed test's unfinished jobs and lets Status release

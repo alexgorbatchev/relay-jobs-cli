@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -24,5 +25,13 @@ func TestSubmissionDiagnosticsCannotHideFailure(t *testing.T) {
 		if _, _, code := execute(context.Background(), args...); code == 0 {
 			t.Fatal(args)
 		}
+	}
+}
+
+func TestSubmissionDialFailureReportsNothingSubmitted(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "missing.sock")
+	_, stderr, code := execute(context.Background(), "--socket", socket, "job", "exec", "--source", t.TempDir(), "--", "true")
+	if code != 1 || !strings.Contains(stderr, "coordinator unavailable at") || !strings.Contains(stderr, "was not submitted") || strings.Contains(stderr, "before resubmitting") {
+		t.Fatalf("%d %q", code, stderr)
 	}
 }

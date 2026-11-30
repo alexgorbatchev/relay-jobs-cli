@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -222,6 +225,9 @@ func (o *options) runCommand(named bool) *cobra.Command {
 		defer rpc.Close()
 		var rec job.Record
 		if err = rpc.Call(c.Context(), "POST", "/jobs", req, &rec); err != nil {
+			if isDialFailure(err) {
+				return fmt.Errorf("coordinator unavailable at %s; job %s was not submitted: %w", o.paths.Socket, id, err)
+			}
 			return fmt.Errorf("submission reply unavailable; query job status %s before resubmitting: %w", id, err)
 		}
 		if detached {
@@ -248,12 +254,23 @@ func (o *options) runCommand(named bool) *cobra.Command {
 	c.Flags().StringArrayVar(&env, "env", nil, "Command environment KEY=VALUE")
 	return c
 }
+
+// isDialFailure reports whether err came from connecting to the socket, before
+// any request bytes were sent, so the coordinator cannot have accepted it.
+func isDialFailure(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
+}
 func (o *options) statusCommand() *cobra.Command {
 	return &cobra.Command{Use: "status <id>", Short: "Read durable job status", Args: cobra.ExactArgs(1), RunE: func(c *cobra.Command, args []string) error {
 		rpc := job.NewRPC(o.paths.Socket)
 		defer rpc.Close()
 		var r job.Record
 		if err := rpc.Call(c.Context(), "GET", "/jobs/"+args[0], nil, &r); err != nil {
+			var api *job.APIError
+			if errors.As(err, &api) && api.Status == http.StatusNotFound {
+				return fmt.Errorf("job %s not found", args[0])
+			}
 			return err
 		}
 		return printReceipt(c, r)
