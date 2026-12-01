@@ -54,8 +54,8 @@ flowchart TB
 Download the versioned archive for your operating system and CPU from the [latest release](https://github.com/alexgorbatchev/relay-jobs-cli/releases/latest). For an Apple silicon Mac:
 
 ```sh
-curl -fLO https://github.com/alexgorbatchev/relay-jobs-cli/releases/download/v1.0.0/relay-jobs_1.0.0_darwin_arm64.tar.gz
-tar -xzf relay-jobs_1.0.0_darwin_arm64.tar.gz
+curl -fLO https://github.com/alexgorbatchev/relay-jobs-cli/releases/download/v1.1.0/relay-jobs_1.1.0_darwin_arm64.tar.gz
+tar -xzf relay-jobs_1.1.0_darwin_arm64.tar.gz
 mkdir -p "$HOME/.local/bin"
 install -m 755 relay-jobs "$HOME/.local/bin/relay-jobs"
 ```
@@ -65,7 +65,7 @@ Add `~/.local/bin` to PATH. Releases include Linux and macOS archives for amd64 
 # Setup
 
 - Configure SSH aliases, existing authentication, and trusted host keys for remote workers. An omitted worker `host` selects a local Unix socket.
-- Install [rsync](https://rsync.samba.org) 3.0.0 or newer on coordinators and workers. macOS bundles openrsync, which lacks the protected-argument and delayed-deletion options source synchronization uses; install Homebrew's `rsync` there. Install each job's runtime and dependencies on its workers; the CLI binary itself does not require Go.
+- Install [rsync](https://rsync.samba.org) 3.0.0 or newer on coordinators and workers. macOS bundles openrsync, which lacks the protected-argument and delayed-deletion options source synchronization uses; install Homebrew's `rsync` there. Install each job's runtime and dependencies on its workers; the CLI binary itself has no runtime dependencies. Linux release binaries are statically linked.
 - `coordinator serve` and `worker serve` check rsync before serving and prepend `$XDG_DATA_HOME/relay-jobs/bin` (default `~/.local/share/relay-jobs/bin`) to their PATH. From an interactive terminal they offer to install a missing or outdated rsync with Homebrew, apt-get, pacman, or dnf; services and `AGENT=1` exit with the detected version instead. The worker records the absolute path of the rsync it verified, and SSH source synchronization runs that executable on the worker regardless of the SSH command PATH.
 - Linux execution requires a running [systemd user manager](https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html). Run `relay-jobs service install --role worker` on workers and `relay-jobs service install --role coordinator` on the submitting machine. The installer starts the service; restart an already active service after reinstalling its binary. Configure lingering separately when services must survive logout.
 - macOS execution requires the native [launchd](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html) user domain and `plutil`. Run `relay-jobs worker serve`, or adapt [the LaunchAgent example](examples/launchd-worker.plist) with the absolute binary path and required tool PATH, save it as `~/Library/LaunchAgents/com.relay-jobs.worker.plist`, and load it with `launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.relay-jobs.worker.plist"`. This example starts at GUI login; it does not provision a system boot daemon. `service install` is Linux-only.
@@ -145,6 +145,7 @@ Environment variables:
 | :--- | :--- |
 | `AGENT` | `1`, `true`, or `yes` selects agent mode |
 | `COLUMNS` | Positive human help width; otherwise the terminal width, or 80 columns |
+| `PWD` | Names the working directory for relative paths when it still refers to it |
 | `HOME` | Base of XDG fallbacks and leading `~` in TOML paths; folded to `~` in output |
 | `XDG_CONFIG_HOME` | Base of the default config (`~/.config`) and of `service install` units |
 | `XDG_STATE_HOME` | Base of the default state directories and sockets (`~/.local/state`) |
@@ -239,7 +240,7 @@ socket = "coordinator.sock"
 
 Those relative paths resolve beside the config file. A custom state path also determines the default socket when `paths.socket` and `--socket` are absent. Use distinct files or overrides when hosting a worker and coordinator on the same machine.
 
-Retention uses Go duration strings such as `24h` or `30m`, not `7d`. Periods must be nonnegative; interval must be positive. Named project jobs support `command`, `cwd`, `env`, `exclude`, `requires`, `workers`, `labels`, and `unavailable`. `cwd` must stay inside the source directory. CLI overrides replace the corresponding project settings.
+Retention uses duration strings such as `24h`, `30m`, or `1h30m`, with the units `h`, `m`, `s`, `ms`, `us`, and `ns`; there is no day unit. Periods must be nonnegative; interval must be positive. Named project jobs support `command`, `cwd`, `env`, `exclude`, `requires`, `workers`, `labels`, and `unavailable`. `cwd` must stay inside the source directory. CLI overrides replace the corresponding project settings.
 
 # Recovery
 
@@ -247,11 +248,15 @@ Run `relay-jobs job list` to list all coordinator receipts, newest submission fi
 
 Keep the printed job ID. Query `relay-jobs job status <id>`, replay `relay-jobs job logs <id>`, or reconnect with `relay-jobs job logs <id> --follow`. Cancel with `relay-jobs job cancel <id>`. SIGINT/SIGTERM/SIGHUP while following requests cancellation. An unreachable worker leaves cancellation pending until recovery; do not submit another copy merely because a reply was lost.
 
-Receipts include ID, state, worker, duration, exit code, optional error, and log-expiry status. Duration includes queueing, synchronization, and execution from submission until the terminal receipt update, or until the query for active jobs. It is a Go duration string rounded to milliseconds, such as `1.25s`. Human output uses labeled fields; agent output uses a JSON object for one receipt or an array for `job list`.
+Receipts include ID, state, worker, duration, exit code, optional error, and log-expiry status. Duration includes queueing, synchronization, and execution from submission until the terminal receipt update, or until the query for active jobs. It is a duration string rounded to milliseconds, such as `1.25s`. Human output uses labeled fields; agent output uses a JSON object for one receipt or an array for `job list`.
 
 Invalid commands and output-write failures exit nonzero. Human help follows the terminal width or `COLUMNS`, falling back to 80 columns for redirected output; agent help stays untruncated.
 
-The [agent usage skill](skills/relay-jobs/SKILL.md) covers the full command interface. `relay-jobs skill` prints its installation command and URL offline.
+The [agent usage skill](skills/relay-jobs/SKILL.md) covers the full command interface. `relay-jobs skill` prints its installation command and URL offline, and `relay-jobs skill install <dir>` downloads it. `relay-jobs completion <shell>` prints a completion script for `bash`, `elvish`, `fish`, `powershell`, or `zsh`.
+
+# Development
+
+The CLI is written in Rust. `just setup` prepares the toolchain, `just build` writes `bin/relay-jobs`, and `just check` runs formatting, Clippy, tests, and coverage. Tests need rsync 3.0.0 or newer and, for execution tests, the systemd user manager on Linux or launchd on macOS. The last Go revision is on the `go-legacy` branch; services, state, and configuration written by it keep working.
 
 # License
 
