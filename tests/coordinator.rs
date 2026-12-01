@@ -1,0 +1,889 @@
+//! Scheduling, recovery, cancellation and log collection.
+
+mod common;
+
+use common::*;
+use relay_jobs::{
+    context::Context,
+    duration::Span,
+    error::Kind,
+    job::{
+        config::{Config, Retention},
+        coordinator::{self, eligible},
+        logs::MAX_LOG_BATCH,
+        model::{Health, PROTOCOL, Record, Request, Spec, WorkerReceipt, new_id, workspace_key},
+        rpc::Rpc,
+        server::{Handler, Response},
+        worker,
+    },
+};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+const MISSING: &str = "/missing/relay-jobs.sock";
+
+fn background() -> Context {
+    Context::background()
+}
+
+fn mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// The job ID in a request's path.
+fn job_id(path: &str) -> String {
+    path.split('/').nth(2).unwrap_or_default().to_owned()
+}
+
+fn hang_up() -> Response {
+    Response {
+        hang_up: true,
+        ..Response::empty(500)
+    }
+}
+
+#[test]
+fn warm_workers_come_first_and_restarts_adopt_running_jobs() {
+    if !native_manager() {
+        return;
+    }
+    let (a, b) = (test_worker(1), test_worker(1));
+    let (a_api, b_api) = (Endpoint::worker(&a), Endpoint::worker(&b));
+    let state = tempfile::tempdir().unwrap();
+    let state = state.path().join("state");
+    let workers = || {
+        vec![
+            worker_config("a", &a_api.socket_text(), &["linux"]),
+            worker_config("b", &b_api.socket_text(), &["linux"]),
+        ]
+    };
+    let first = coordinator(&state, workers());
+    let source = Source::new();
+    let mut request = source.request(&["sh", "-c", "printf exact; sleep .2"]);
+    request.spec.labels = vec!["linux".into()];
+    fs::create_dir_all(
+        b.cache
+            .join("workspaces")
+            .join(workspace_key(&request.source)),
+    )
+    .unwrap();
+    first.submit(&first.context, &request).unwrap();
+    first.submit(&first.context, &request).unwrap();
+    let record = wait(|| first.store.get(&request.id), &["succeeded"]);
+    assert_eq!(record.worker, "b");
+    let out = fs::read(first.store.path(&request.id, "stdout")).unwrap();
+    assert_eq!(out, b"exact");
+
+    let mut second = request.clone();
+    second.id = new_id();
+    second.spec.command = vec![
+        "sh".into(),
+        "-c".into(),
+        "echo run >> count; printf once; sleep .5".into(),
+    ];
+    first.submit(&first.context, &second).unwrap();
+    wait(|| first.store.get(&second.id), &["running"]);
+    drop(first);
+    let resumed = coordinator(&state, workers());
+    resumed.start(&resumed.context).unwrap();
+    let record = wait(|| resumed.store.get(&second.id), &["succeeded"]);
+    assert_eq!(record.worker, "b");
+    let count = fs::read(Path::new(&record.workspace).join("count")).unwrap();
+    assert_eq!(count, b"run\n");
+
+    // Missing tools are a configuration problem, never a reason to run locally.
+    let other = Source::new();
+    let mut bad = other.request(&["true"]);
+    bad.spec.requires = vec!["nonexistent-relay-jobs-tool".into()];
+    bad.spec.unavailable = "local".into();
+    resumed.submit(&resumed.context, &bad).unwrap();
+    let record = wait(|| resumed.store.get(&bad.id), &["failed"]);
+    assert!(record.error.contains("missing tools"), "{record:?}");
+}
+
+#[test]
+fn offline_jobs_fail_or_fall_back_as_asked() {
+    if !native_manager() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let offline = coordinator(
+        &dir.path().join("state"),
+        vec![worker_config("down", MISSING, &[])],
+    );
+    for (policy, want) in [("fail", "failed"), ("local", "succeeded")] {
+        let source = Source::new();
+        let mut request = source.request(&["printf", "fallback"]);
+        request.spec.unavailable = policy.into();
+        offline.submit(&offline.context, &request).unwrap();
+        let record = wait(|| offline.store.get(&request.id), &[want]);
+        if policy == "local" {
+            assert_eq!(record.worker, "local");
+            assert_eq!(record.workspace, request.source);
+            let out = fs::read(offline.store.path(&request.id, "stdout")).unwrap();
+            assert_eq!(out, b"fallback");
+        } else {
+            assert_eq!(
+                record.error,
+                "no reachable worker; local fallback is disabled"
+            );
+        }
+    }
+}
+
+#[test]
+fn local_fallback_queues_and_cancels() {
+    if !native_manager() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let local = coordinator(
+        &dir.path().join("state"),
+        vec![worker_config("offline", MISSING, &[])],
+    );
+    let (first_source, second_source) = (Source::new(), Source::new());
+    let mut first = first_source.request(&["sleep", "60"]);
+    first.spec.unavailable = "local".into();
+    local.submit(&local.context, &first).unwrap();
+    wait(|| local.store.get(&first.id), &["running"]);
+    let mut second = second_source.request(&["printf", "queued fallback"]);
+    second.spec.unavailable = "local".into();
+    local.submit(&local.context, &second).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(local.store.get(&second.id).unwrap().state, "queued");
+    let canceled = local.cancel(&background(), &first.id).unwrap();
+    assert_eq!(canceled.state, "canceled");
+    let record = wait(|| local.store.get(&second.id), &["succeeded"]);
+    assert_eq!(record.worker, "local");
+}
+
+#[test]
+fn a_lost_start_reply_is_never_replayed() {
+    if !native_manager() {
+        return;
+    }
+    let (first, fallback) = (test_worker(1), test_worker(1));
+    let handler = worker::handler(&first);
+    let starter = first.worker.clone();
+    let lossy = Endpoint::new(Arc::new(move |request| {
+        if request.path.ends_with("/start") {
+            starter
+                .start(&Context::background(), &job_id(&request.path))
+                .unwrap();
+            return hang_up();
+        }
+        handler(request)
+    }));
+    let second = Endpoint::worker(&fallback);
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator(
+        &dir.path().join("state"),
+        vec![
+            worker_config("first", &lossy.socket_text(), &[]),
+            worker_config("second", &second.socket_text(), &[]),
+        ],
+    );
+    let source = Source::new();
+    let mut request = source.request(&["sh", "-c", "printf execution >> count; sleep .1"]);
+    request.spec.unavailable = "local".into();
+    coordinator.submit(&coordinator.context, &request).unwrap();
+    let record = wait(|| coordinator.store.get(&request.id), &["succeeded"]);
+    assert_eq!(record.worker, "first");
+    let count = fs::read(Path::new(&record.workspace).join("count")).unwrap();
+    assert_eq!(count, b"execution");
+    assert!(
+        fallback
+            .store
+            .get(&request.id)
+            .unwrap_err()
+            .is(Kind::NotFound)
+    );
+    assert!(!source.path().join("count").exists());
+}
+
+#[test]
+fn cancellation_survives_a_lost_connection_and_a_restart() {
+    if !native_manager() {
+        return;
+    }
+    let worker = test_worker(1);
+    let endpoint = Endpoint::worker(&worker);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let config = || vec![worker_config("worker", &endpoint.socket_text(), &[])];
+    let first = coordinator(&state, config());
+    let source = Source::new();
+    let running = source.request(&["sleep", "60"]);
+    first.submit(&first.context, &running).unwrap();
+    wait(|| first.store.get(&running.id), &["running"]);
+    let queued = source.request(&["sleep", "60"]);
+    first.submit(&first.context, &queued).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(first.store.get(&queued.id).unwrap().state, "queued");
+    let canceled = first.cancel(&background(), &queued.id).unwrap();
+    assert_eq!(canceled.state, "canceled");
+    // Break the connection after execution began. The request stays durable.
+    let offline = endpoint.socket.with_extension("offline");
+    fs::rename(&endpoint.socket, &offline).unwrap();
+    for worker in &first.workers {
+        worker.close();
+    }
+    let error = loop {
+        // A kept connection may still carry the first attempt.
+        match first.cancel(&background(), &running.id) {
+            Err(error) => break Some(error),
+            Ok(record) if record.state == "canceled" => break None,
+            Ok(_) => {}
+        }
+    };
+    if let Some(error) = error {
+        assert!(error.is(Kind::Dial), "{error}");
+        wait_for("the recorded failure", || {
+            let record = first.store.get(&running.id).unwrap();
+            record.state == "canceling" && record.error.starts_with("cancellation unconfirmed: ")
+        });
+    }
+    drop(first);
+    fs::rename(&offline, &endpoint.socket).unwrap();
+    let resumed = coordinator(&state, config());
+    resumed.start(&resumed.context).unwrap();
+    wait(|| resumed.store.get(&running.id), &["canceled"]);
+    let missing = resumed.cancel(&background(), &new_id()).unwrap_err();
+    assert!(missing.is(Kind::NotFound));
+    resumed.cancel(&background(), &queued.id).unwrap();
+}
+
+#[test]
+fn interrupted_synchronization_fails_without_running() {
+    let worker = test_worker(1);
+    let endpoint = Endpoint::worker(&worker);
+    let dir = tempfile::tempdir().unwrap();
+    for (name, reachable) in [("worker", true), ("removed", true), ("offline", false)] {
+        let state = dir.path().join(name);
+        let coordinator = coordinator(
+            &state,
+            vec![
+                worker_config("worker", &endpoint.socket_text(), &[]),
+                worker_config("offline", MISSING, &[]),
+            ],
+        );
+        let source = Source::new();
+        let request = source.request(&["true"]);
+        let mut record = worker.prepare(&request).unwrap();
+        record.state = "syncing".into();
+        record.worker = name.into();
+        coordinator.store.put(&record).unwrap();
+        coordinator.start(&coordinator.context).unwrap();
+        let failed = wait(|| coordinator.store.get(&request.id), &["failed"]);
+        assert_eq!(failed.exit_code, 125);
+        assert!(
+            failed
+                .error
+                .starts_with("coordinator interrupted source sync; command was not submitted")
+        );
+        assert_eq!(
+            failed.error.contains("reservation expires automatically"),
+            !reachable
+        );
+        let left = worker.store.get(&request.id).unwrap().state;
+        assert_eq!(left == "canceled", name == "worker");
+        worker.cancel(&background(), &request.id).unwrap();
+    }
+}
+
+#[test]
+fn a_reservation_without_a_start_request_resumes_on_its_worker() {
+    if !native_manager() {
+        return;
+    }
+    let worker = test_worker(1);
+    let endpoint = Endpoint::worker(&worker);
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator(
+        &dir.path().join("state"),
+        vec![worker_config("worker", &endpoint.socket_text(), &[])],
+    );
+    let source = Source::new();
+    let request = source.request(&["printf", "adopted"]);
+    let mut record = worker.prepare(&request).unwrap();
+    record.state = "starting".into();
+    record.worker = "worker".into();
+    record.submitted = true;
+    coordinator.store.put(&record).unwrap();
+    // The fallback worker resumes its own reservations the same way.
+    let local_source = Source::new();
+    let local_request = local_source.request(&["printf", "adopted"]);
+    let mut local = coordinator.local.prepare(&local_request).unwrap();
+    local.state = "starting".into();
+    local.worker = "local".into();
+    local.submitted = true;
+    coordinator.store.put(&local).unwrap();
+    coordinator.start(&coordinator.context).unwrap();
+    for id in [&request.id, &local_request.id] {
+        wait(|| coordinator.store.get(id), &["succeeded"]);
+        let out = fs::read(coordinator.store.path(id, "stdout")).unwrap();
+        assert_eq!(out, b"adopted");
+    }
+}
+
+#[test]
+fn dispatch_failures_stay_on_one_side_of_execution() {
+    if !native_manager() {
+        return;
+    }
+    for mode_name in [
+        "reserve rejected",
+        "sync rejected",
+        "cleanup reply lost",
+        "reserve connection lost",
+        "reservation refused",
+        "busy at reservation",
+        "local launch rejected",
+    ] {
+        let first = test_worker(1);
+        let second = test_worker(1);
+        let handler = worker::handler(&first);
+        let cache = first.cache.clone();
+        fs::create_dir_all(&cache).unwrap();
+        let refusals = AtomicUsize::new(0);
+        let endpoint = Endpoint::new(Arc::new(move |request| {
+            if request.path == "/jobs" {
+                match mode_name {
+                    "reserve rejected" => {
+                        mode(&cache, 0o500);
+                        let response = handler(request);
+                        mode(&cache, 0o700);
+                        return response;
+                    }
+                    "reserve connection lost" => return hang_up(),
+                    "reservation refused" => {
+                        return Response::json(&Record {
+                            state: "canceled".into(),
+                            ..Record::default()
+                        });
+                    }
+                    "busy at reservation" if refusals.fetch_add(1, Ordering::SeqCst) == 0 => {
+                        return Response::failure(409, "worker busy");
+                    }
+                    _ => {}
+                }
+            }
+            if request.path.ends_with("/cancel") && mode_name == "cleanup reply lost" {
+                return hang_up();
+            }
+            handler(request)
+        }));
+        let second_endpoint = Endpoint::worker(&second);
+        let mut workers = vec![worker_config("first", &endpoint.socket_text(), &[])];
+        if mode_name == "reserve connection lost" {
+            workers.push(worker_config("second", &second_endpoint.socket_text(), &[]));
+        }
+        let source = Source::new();
+        let mut request = source.request(&["printf", "selected"]);
+        if mode_name == "local launch rejected" {
+            workers[0].socket = MISSING.into();
+            request.spec.unavailable = "local".into();
+        }
+        let denied = ["sync rejected", "cleanup reply lost"].contains(&mode_name);
+        if denied {
+            if root_user() {
+                continue;
+            }
+            request.spec.unavailable = "local".into();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let binary = if mode_name == "local launch rejected" {
+            "/nonexistent/relay-jobs"
+        } else {
+            BINARY
+        };
+        let coordinator = coordinator_with(
+            &dir.path().join("state"),
+            &workers_config(workers),
+            binary,
+            Retention::default(),
+        );
+        if denied {
+            mode(source.path(), 0o000);
+        }
+        coordinator.submit(&coordinator.context, &request).unwrap();
+        let want = match mode_name {
+            "reserve connection lost" | "busy at reservation" => "succeeded",
+            "local launch rejected" => "lost",
+            _ => "failed",
+        };
+        let record = wait(|| coordinator.store.get(&request.id), &[want]);
+        mode(source.path(), 0o700);
+        match mode_name {
+            "reserve connection lost" => assert_eq!(record.worker, "second"),
+            "cleanup reply lost" => {
+                assert!(record.error.contains("reservation cleanup"), "{record:?}");
+            }
+            "reservation refused" => {
+                assert_eq!(record.error, "worker reservation is canceled");
+            }
+            "reserve rejected" => assert!(record.error.starts_with("reserve worker: ")),
+            _ => {}
+        }
+        assert!(!(denied && record.worker == "local"), "{record:?}");
+        drop(coordinator);
+        let _ = first.cancel(&background(), &request.id);
+    }
+}
+
+#[test]
+fn ssh_configuration_failures_never_run_locally() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut worker = worker_config("bad", "/missing", &[]);
+    worker.host = "builder".into();
+    let tools = dir.path().join("tools");
+    fs::create_dir(&tools).unwrap();
+    write_tool(
+        &tools.join("ssh"),
+        "#!/bin/sh\necho 'Host key verification failed.' >&2\nexit 255\n",
+    );
+    // Only this coordinator's search path sees the stand-in.
+    let paths = relay_jobs::job::model::Paths {
+        state: dir.path().join("state"),
+        ..Default::default()
+    };
+    let coordinator = Arc::new(coordinator::Coordinator::new(
+        &paths,
+        &workers_config(vec![worker]),
+        BINARY.into(),
+        Retention::default(),
+        prepend(&tools, &relay_jobs::paths::search_path()),
+    ));
+    let source = Source::new();
+    let mut request = source.request(&["true"]);
+    request.spec.unavailable = "local".into();
+    coordinator.submit(&background(), &request).unwrap();
+    let record = wait(|| coordinator.store.get(&request.id), &["failed"]);
+    assert_eq!(
+        record.error,
+        "worker configuration: SSH configuration: Host key verification failed."
+    );
+    assert!(record.worker.is_empty());
+    assert!(
+        coordinator
+            .local
+            .store
+            .get(&request.id)
+            .unwrap_err()
+            .is(Kind::NotFound)
+    );
+    coordinator.close();
+}
+
+#[test]
+fn the_api_validates_and_reports() {
+    let worker = test_worker(1);
+    let worker_api = Endpoint::worker(&worker);
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator(
+        &dir.path().join("state"),
+        vec![worker_config("worker", &worker_api.socket_text(), &[])],
+    );
+    let context = background();
+    let api = Endpoint::new(coordinator::handler(&coordinator, &coordinator.context));
+    let rpc = Rpc::new(&api.socket);
+    let workers: Vec<WorkerReceipt> = rpc.get(&context, "/workers").unwrap();
+    assert_eq!(workers.len(), 1);
+    assert_eq!(rpc.get::<Vec<Record>>(&context, "/jobs").unwrap(), []);
+    let submit = |request: &Request| {
+        rpc.call::<_, Record>(&context, hyper::Method::POST, "/jobs", Some(request))
+    };
+    let source = Source::new();
+    let mut invalid = source.request(&["true"]);
+    invalid.id = "bad".into();
+    let error = submit(&invalid).unwrap_err();
+    assert_eq!(
+        (error.api_status(), error.message()),
+        (Some(400), "invalid job ID")
+    );
+    let unknown = serde_json::json!({"unknown": true});
+    let error = rpc
+        .call::<_, Record>(&context, hyper::Method::POST, "/jobs", Some(&unknown))
+        .unwrap_err();
+    assert_eq!(
+        (error.api_status(), error.message()),
+        (Some(400), "json: unknown field \"unknown\"")
+    );
+    let mut missing = source.request(&["true"]);
+    missing.source = "/nonexistent-rj-source".into();
+    let error = submit(&missing).unwrap_err();
+    assert_eq!(error.message(), "source must be an accessible directory");
+    let mut unmatched = source.request(&["true"]);
+    unmatched.spec.workers = vec!["unknown".into()];
+    submit(&unmatched).unwrap();
+    let failed = wait(
+        || rpc.get(&context, &format!("/jobs/{}", unmatched.id)),
+        &["failed"],
+    );
+    assert_eq!(failed.error, "no workers match this job");
+    rpc.post(&context, &format!("/jobs/{}/cancel", unmatched.id))
+        .unwrap();
+    for (target, status) in [
+        (format!("/jobs/{}", new_id()), 404),
+        ("/nowhere".into(), 404),
+        ("/jobs/".into(), 404),
+    ] {
+        let error = rpc.get::<Record>(&context, &target).unwrap_err();
+        assert_eq!(error.api_status(), Some(status));
+    }
+    for (target, status) in [
+        (format!("/jobs/{}/cancel", new_id()), 404),
+        ("/workers".into(), 405),
+        (format!("/jobs/{}", unmatched.id), 405),
+        (format!("/jobs/{}/log", unmatched.id), 405),
+    ] {
+        let error = rpc.post(&context, &target).unwrap_err();
+        assert_eq!(error.api_status(), Some(status), "{target}");
+    }
+    for target in ["/jobs".to_owned(), format!("/jobs/{}/cancel", unmatched.id)] {
+        let method = hyper::Method::DELETE;
+        let error = rpc
+            .call::<(), Record>(&context, method, &target, None)
+            .unwrap_err();
+        assert_eq!(error.api_status(), Some(405));
+    }
+    let mut out = Vec::new();
+    let (count, result) = rpc.log(&context, &unmatched.id, "stdout", 0, &mut out);
+    result.unwrap();
+    assert_eq!(count, 0);
+    let mut conflict = unmatched.clone();
+    conflict.spec.command = vec!["false".into()];
+    let error = submit(&conflict).unwrap_err();
+    assert_eq!(error.api_status(), Some(409));
+    for value in ["0", "-1s", "invalid"] {
+        let error = rpc
+            .get::<Vec<WorkerReceipt>>(&context, &format!("/workers?timeout={value}"))
+            .unwrap_err();
+        assert_eq!(error.api_status(), Some(400));
+    }
+    coordinator.close();
+    let error = submit(&source.request(&["true"])).unwrap_err();
+    assert_eq!(error.message(), "coordinator is stopping");
+    let error = submit(&Request::default()).unwrap_err();
+    assert_eq!(error.message(), "coordinator is stopping");
+}
+
+#[test]
+fn unreadable_state_stops_recovery_and_submission() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = Source::new();
+    let request = source.request(&["true"]);
+    let blocked = dir.path().join("blocked");
+    fs::write(&blocked, "").unwrap();
+    let unreadable = coordinator(&blocked, vec![]);
+    assert!(unreadable.submit(&unreadable.context, &request).is_err());
+    assert!(unreadable.start(&unreadable.context).is_err());
+    assert!(unreadable.list().is_err());
+    let corrupt = coordinator(&dir.path().join("corrupt"), vec![]);
+    fs::create_dir_all(corrupt.store.path(&request.id, "")).unwrap();
+    fs::write(corrupt.store.path(&request.id, "record.json"), "corrupt").unwrap();
+    assert!(corrupt.submit(&corrupt.context, &request).is_err());
+    if root_user() {
+        return;
+    }
+    let worker = test_worker(1);
+    let endpoint = Endpoint::worker(&worker);
+    let coordinator = coordinator(
+        &dir.path().join("readonly"),
+        vec![worker_config("worker", &endpoint.socket_text(), &[])],
+    );
+    let mut record = Record {
+        request: source.request(&["true"]),
+        state: "queued".into(),
+        ..Record::default()
+    };
+    coordinator.store.put(&record).unwrap();
+    let job = coordinator.store.path(record.id(), "");
+    mode(&job, 0o500);
+    assert!(coordinator.assign(&background(), &mut record).is_err());
+    assert!(coordinator.run(&background(), record.clone()).is_err());
+    mode(&job, 0o700);
+    let ended = background();
+    ended.cancel();
+    let error = coordinator.assign(&ended, &mut record).unwrap_err();
+    assert!(error.is(Kind::Canceled));
+    // An ended monitor leaves the receipt as it was.
+    coordinator.run(&ended, record).unwrap();
+}
+
+#[test]
+fn labels_and_names_restrict_workers() {
+    let worker = worker_config("worker", "/s", &["linux"]);
+    let spec = |workers: &[&str], labels: &[&str]| Spec {
+        workers: workers.iter().map(|s| (*s).to_owned()).collect(),
+        labels: labels.iter().map(|s| (*s).to_owned()).collect(),
+        ..Spec::default()
+    };
+    assert!(eligible(&worker, &spec(&[], &[])));
+    assert!(eligible(&worker, &spec(&["worker"], &["linux"])));
+    assert!(!eligible(&worker, &spec(&["other"], &[])));
+    assert!(!eligible(&worker, &spec(&[], &["linux", "unmatched"])));
+}
+
+#[test]
+fn collection_is_bounded_and_fair() {
+    let worker = test_worker(1);
+    let source = Source::new();
+    let request = source.request(&["true"]);
+    let mut record = worker.prepare(&request).unwrap();
+    let data = b"\0\xff\xef\xbb\xbf\n".repeat(usize::try_from(MAX_LOG_BATCH).unwrap() / 6 + 100);
+    fs::write(worker.store.path(&request.id, "stdout"), &data).unwrap();
+    fs::write(
+        worker.store.path(&request.id, "stderr"),
+        "stderr gets a turn",
+    )
+    .unwrap();
+    let endpoint = Endpoint::worker(&worker);
+    let dir = tempfile::tempdir().unwrap();
+    let remote = coordinator(
+        &dir.path().join("remote"),
+        vec![worker_config("worker", &endpoint.socket_text(), &[])],
+    );
+    record.worker = "worker".into();
+    record.state = "running".into();
+    remote.store.put(&record).unwrap();
+    let pending = remote.copy_logs(&background(), &record).unwrap_err();
+    assert!(pending.is(Kind::LogsPending));
+    let copy = |name| fs::read(remote.store.path(&request.id, name)).unwrap();
+    assert_eq!(copy("stderr"), b"stderr gets a turn");
+    remote.copy_logs(&background(), &record).unwrap();
+    assert!(copy("stdout") == data, "chunked collection changed bytes");
+    // A pending collection keeps a canceled job's request open.
+    fs::remove_file(remote.store.path(&request.id, "stdout")).unwrap();
+    let canceling = remote.cancel(&background(), &request.id).unwrap();
+    assert_eq!(canceling.state, "canceling");
+    wait(|| remote.store.get(&request.id), &["canceled"]);
+
+    let local = coordinator(&dir.path().join("local"), vec![]);
+    record.worker = "local".into();
+    local.local.store.put(&record).unwrap();
+    local.store.put(&record).unwrap();
+    fs::write(local.local.store.path(&request.id, "stdout"), &data).unwrap();
+    fs::write(local.local.store.path(&request.id, "stderr"), "local err").unwrap();
+    let pending = local.copy_logs(&background(), &record).unwrap_err();
+    assert!(pending.is(Kind::LogsPending));
+    local.copy_logs(&background(), &record).unwrap();
+    assert!(fs::read(local.store.path(&request.id, "stdout")).unwrap() == data);
+    fs::remove_file(local.local.store.path(&request.id, "stdout")).unwrap();
+    local.copy_logs(&background(), &record).unwrap();
+
+    let mut absent = record.clone();
+    absent.request.id = new_id();
+    absent.worker = "worker".into();
+    assert!(remote.copy_logs(&background(), &absent).is_err());
+    absent.worker = "removed".into();
+    let error = remote.status(&background(), &absent).unwrap_err();
+    assert_eq!(
+        error.message(),
+        "assigned worker \"removed\" is absent from configuration"
+    );
+    let error = remote.cancel_worker(&background(), &absent).unwrap_err();
+    assert_eq!(error.message(), "assigned worker is not configured");
+    record.state = "canceled".into();
+    local.store.put(&record).unwrap();
+    local.local.store.put(&record).unwrap();
+}
+
+#[test]
+fn unreadable_worker_output_is_an_error() {
+    if root_user() {
+        return;
+    }
+    let worker = test_worker(1);
+    let endpoint = Endpoint::worker(&worker);
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator(
+        &dir.path().join("state"),
+        vec![worker_config("worker", &endpoint.socket_text(), &[])],
+    );
+    let source = Source::new();
+    let mut record = Record {
+        request: source.request(&["true"]),
+        state: "running".into(),
+        worker: "worker".into(),
+        ..Record::default()
+    };
+    coordinator.store.put(&record).unwrap();
+    assert!(coordinator.copy_logs(&background(), &record).is_err());
+    record.worker = "local".into();
+    coordinator.local.store.put(&record).unwrap();
+    let path = coordinator.local.store.path(record.id(), "stdout");
+    fs::write(&path, "bytes").unwrap();
+    mode(&path, 0);
+    assert!(coordinator.copy_logs(&background(), &record).is_err());
+    let copy = coordinator.store.path(record.id(), "stdout");
+    fs::remove_file(&copy).unwrap();
+    fs::create_dir(&copy).unwrap();
+    assert!(coordinator.copy_logs(&background(), &record).is_err());
+    record.state = "canceled".into();
+    coordinator.local.store.put(&record).unwrap();
+}
+
+fn slow(delay: Duration, health: Health) -> Handler {
+    Arc::new(move |request| {
+        if request.context.sleep(delay) {
+            Response::json(&health)
+        } else {
+            hang_up()
+        }
+    })
+}
+
+#[test]
+fn listing_probes_concurrently_in_configuration_order() {
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let handler: Handler = {
+        let (active, peak) = (active.clone(), peak.clone());
+        Arc::new(move |request| {
+            peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            request.context.sleep(PATIENCE);
+            active.fetch_sub(1, Ordering::SeqCst);
+            hang_up()
+        })
+    };
+    let slow = Endpoint::new(handler);
+    let healthy = test_worker(2);
+    let fast = Endpoint::worker(&healthy);
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator(
+        &dir.path().join("state"),
+        vec![
+            worker_config("slow-a", &slow.socket_text(), &[]),
+            worker_config("healthy", &fast.socket_text(), &[]),
+            worker_config("slow-b", &slow.socket_text(), &[]),
+        ],
+    );
+    let api = Endpoint::new(coordinator::handler(&coordinator, &coordinator.context));
+    let rpc = Rpc::new(&api.socket).limited(PATIENCE);
+    let began = Instant::now();
+    let out: Vec<WorkerReceipt> = rpc.get(&background(), "/workers?timeout=500ms").unwrap();
+    assert!(began.elapsed() < Duration::from_secs(10));
+    let names: Vec<_> = out.iter().map(|worker| worker.name.as_str()).collect();
+    assert_eq!(names, ["slow-a", "healthy", "slow-b"]);
+    assert!(out[0].error.ends_with("context deadline exceeded"));
+    assert!(out[1].error.is_empty() && out[1].health.slots == 2);
+    assert!(!out[2].error.is_empty());
+    assert_eq!(peak.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn scheduling_uses_the_configured_availability_budget() {
+    for (timeout, available) in [("50ms", false), ("30s", true)] {
+        let health = Health {
+            protocol: PROTOCOL,
+            slots: 2,
+            ..Health::default()
+        };
+        let endpoint = Endpoint::new(slow(Duration::from_millis(500), health));
+        let mut config =
+            workers_config(vec![worker_config("worker", &endpoint.socket_text(), &[])]);
+        config.coordinator.worker_timeout = Some(timeout.into());
+        let dir = tempfile::tempdir().unwrap();
+        let coordinator = coordinator_with(
+            &dir.path().join("state"),
+            &config,
+            BINARY,
+            Retention::default(),
+        );
+        let source = Source::new();
+        let record = Record {
+            request: source.request(&["true"]),
+            ..Record::default()
+        };
+        let (candidates, busy) = coordinator.candidates(&background(), &record).unwrap();
+        assert!(!busy);
+        assert_eq!(candidates.len() == 1, available);
+    }
+}
+
+#[test]
+fn candidates_rank_warm_then_idle_then_name() {
+    let health = |warm, busy| Health {
+        protocol: PROTOCOL,
+        slots: 4,
+        warm,
+        busy,
+        ..Health::default()
+    };
+    let endpoints: Vec<_> = [
+        ("d", health(false, 0)),
+        ("c", health(true, 2)),
+        ("b", health(true, 1)),
+        ("a", health(true, 2)),
+        ("full", health(true, 4)),
+    ]
+    .into_iter()
+    .map(|(name, health)| (name, Endpoint::new(slow(Duration::ZERO, health))))
+    .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator_with(
+        &dir.path().join("state"),
+        &Config {
+            coordinator: relay_jobs::job::config::CoordinatorSettings {
+                worker_timeout: Some("30s".into()),
+            },
+            ..workers_config(
+                endpoints
+                    .iter()
+                    .map(|(name, endpoint)| worker_config(name, &endpoint.socket_text(), &[]))
+                    .collect(),
+            )
+        },
+        BINARY,
+        Retention::default(),
+    );
+    let source = Source::new();
+    let record = Record {
+        request: source.request(&["true"]),
+        ..Record::default()
+    };
+    let (candidates, busy) = coordinator.candidates(&background(), &record).unwrap();
+    assert!(busy);
+    let names: Vec<_> = candidates
+        .iter()
+        .map(|candidate| candidate.transport.config.name.as_str())
+        .collect();
+    assert_eq!(names, ["b", "a", "c", "d"]);
+}
+
+#[test]
+fn services_run_until_stopped_and_refuse_a_second_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator(&dir.path().join("state"), vec![]);
+    let served = coordinator.coordinator.clone();
+    let endpoint =
+        Endpoint::serving(move |context, socket| coordinator::serve(context, socket, &served));
+    let second = coordinator::serve(&background(), &endpoint.socket, &coordinator).unwrap_err();
+    assert_eq!(
+        second.message(),
+        "service already running or lock unavailable: resource temporarily unavailable"
+    );
+    let socket = endpoint.socket.clone();
+    endpoint.stop().unwrap();
+    assert!(!socket.exists());
+    let mut invalid = coordinator_with(
+        &dir.path().join("invalid"),
+        &Config::default(),
+        BINARY,
+        Retention {
+            interval: Span::ZERO,
+            ..Retention::default()
+        },
+    );
+    let invalid = &mut invalid.coordinator;
+    assert!(coordinator::serve(&background(), &socket, invalid).is_err());
+}

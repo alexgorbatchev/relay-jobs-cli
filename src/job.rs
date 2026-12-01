@@ -1,0 +1,19 @@
+//! Native remote command execution over private Unix sockets.
+
+#[cfg_attr(target_os = "macos", path = "job/backend_macos.rs")]
+#[cfg_attr(not(target_os = "macos"), path = "job/backend_linux.rs")]
+pub mod backend;
+pub mod config;
+pub mod coordinator;
+pub mod diagnostic;
+pub mod execution;
+pub mod logs;
+pub mod model;
+mod monitor;
+pub mod retention;
+pub mod rpc;
+pub mod server;
+pub mod store;
+pub mod sync;
+pub mod transport;
+pub mod worker;

@@ -4,7 +4,7 @@ description: Use when submitting remote commands, configuring workers, inspectin
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-22 22:15
-  last_modified: 2026-11-29 10:30
+  last_modified: 2026-11-30 18:00
   status: current
 ---
 
@@ -29,6 +29,7 @@ Environment variables. Empty XDG values count as unset. Job commands never forwa
 | --- | --- | --- |
 | `AGENT` | every command | `1`, `true`, or `yes`, ignoring case and surrounding space, selects agent mode: compact help with the skill alert, JSON receipts and listings, `ERR:` diagnostics, and untimed logs. |
 | `COLUMNS` | every command | Positive integer width for human help; otherwise the terminal width, or 80 columns when redirected. |
+| `PWD` | every command | Names the working directory for relative paths when it still refers to it. |
 | `HOME` | every command | Base of the XDG fallbacks below and of a leading `~` in TOML paths; displayed paths fold it to `~`. macOS native execution jobs receive it. |
 | `XDG_CONFIG_HOME` | every command, `service install` | Base of the `--config` default, `relay-jobs/relay-jobs.toml` (`~/.config` when unset); `service install` writes units to its `systemd/user`. |
 | `XDG_STATE_HOME` | every command | Base of the state default (`~/.local/state` when unset): `relay-jobs` for the coordinator and clients, `relay-jobs-worker` for workers. The default socket lives there. |
@@ -80,7 +81,7 @@ Configure automatic cleanup on `coordinator serve`, `worker serve`, or `service 
 | `--workspace-retention` | duration | 720h0m0s | Delete tracked worker workspaces after thirty idle days; 0 disables expiry. |
 | `--cleanup-interval` | duration | 1h0m0s | Positive interval between cleanup passes; also run at service startup. |
 
-Use Go durations such as `24h` or `30m`, not `7d`. Both retention periods must be nonnegative. Each remote worker owns its workspace policy; the coordinator never deletes fallback's original checkout. Worker logs remain until the coordinator acknowledges durable collection. Active or unresolved jobs and held workspace locks protect data. Keep receipts, `started` markers, and lock files indefinitely: they prevent replay of an old ID. Expired log requests fail with HTTP 410; status and same-ID replay protection remain available. Workspace removal includes preserved dependency directories, so bootstrap dependencies on the next job. Untracked directories and workspace symlinks are not removed.
+Use durations such as `24h` or `30m`, not `7d`. Both retention periods must be nonnegative. Each remote worker owns its workspace policy; the coordinator never deletes fallback's original checkout. Worker logs remain until the coordinator acknowledges durable collection. Active or unresolved jobs and held workspace locks protect data. Keep receipts, `started` markers, and lock files indefinitely: they prevent replay of an old ID. Expired log requests fail with HTTP 410; status and same-ID replay protection remain available. Workspace removal includes preserved dependency directories, so bootstrap dependencies on the next job. Untracked directories and workspace symlinks are not removed.
 
 ## `relay-jobs worker`
 
@@ -124,11 +125,11 @@ Submit literal executable arguments after `--`. Generate an ID before submission
 | `--unavailable` | string | fail | `fail` or explicit `local` fallback before execution submission; for `job run`, the job's `unavailable` field when set. |
 | `--detach` | bool | false | Submit and print a receipt without following; JSON in agent mode. |
 | `--quiet` | bool | false | Omit the job ID prefix from stderr; use `--id` when retaining an ID is necessary. |
-| `--workers` | stringSlice | [] | Comma-separated eligible worker names. |
-| `--exclude` | stringSlice | [] | Rsync patterns excluded from source and protected from deletion remotely. |
-| `--requires` | stringSlice | [] | Required worker executables on PATH. |
-| `--labels` | stringSlice | [] | Required worker labels. |
-| `--env` | stringArray | [] | Repeat KEY=VALUE to set command environment. |
+| `--workers` | string | empty | Comma-separated eligible worker names; repeatable. |
+| `--exclude` | string | empty | Comma-separated rsync patterns excluded from source and protected from deletion remotely; repeatable. |
+| `--requires` | string | empty | Comma-separated required worker executables on PATH; repeatable. |
+| `--labels` | string | empty | Comma-separated required worker labels; repeatable. |
+| `--env` | string | empty | Repeat KEY=VALUE to set command environment. |
 
 Synchronization checksums files, updates modes, and deletes removed source files. `.git/` is always excluded. Specify dependency/cache exclusions explicitly; do not copy host-built dependencies to another platform. Source reads must remain stable during synchronization; this tool does not freeze files edited concurrently. Each source directory has a distinct workspace identity. Worker reservation spans sync and execution.
 
@@ -159,7 +160,7 @@ List the coordinator's durable receipts, newest submission first, with ID ascend
 
 ## `relay-jobs job status <id>`
 
-Print the coordinator's durable receipt as labeled text, or JSON in agent mode, with `id`, `state`, `worker`, `duration`, `exit_code`, optional `error`, and `logs_expired: true` after cleanup. Duration includes queueing, synchronization, and execution from coordinator submission until the terminal receipt update, or until the query for active jobs. It is a Go duration string rounded to milliseconds. Job list returns an array of these objects. A worker outage after submission keeps the job pending reconciliation, with an explanatory error; it is not safe to start another copy. `lost` means the execution unit disappeared without a completion receipt. Repair the worker connection and recheck before manually deciding to submit a new ID. An ID the coordinator never recorded reports `job <id> not found`.
+Print the coordinator's durable receipt as labeled text, or JSON in agent mode, with `id`, `state`, `worker`, `duration`, `exit_code`, optional `error`, and `logs_expired: true` after cleanup. Duration includes queueing, synchronization, and execution from coordinator submission until the terminal receipt update, or until the query for active jobs. It is a duration string rounded to milliseconds. Job list returns an array of these objects. A worker outage after submission keeps the job pending reconciliation, with an explanatory error; it is not safe to start another copy. `lost` means the execution unit disappeared without a completion receipt. Repair the worker connection and recheck before manually deciding to submit a new ID. An ID the coordinator never recorded reports `job <id> not found`.
 
 ## `relay-jobs job logs <id>`
 
@@ -198,7 +199,7 @@ Choose an XDG data directory without quotes, backslashes, or control characters;
 
 ## `relay-jobs skill`
 
-Print the Skills CLI installation command and canonical skill URL to stdout, byte-identical in both modes, without network access or reading configuration. It accepts no arguments or command-specific flags; extra arguments and output-write failures exit 1. Read the URL using authenticated repository access when required. Output:
+Print the Skills CLI installation command and canonical skill URL to stdout, byte-identical in both modes, without network access or reading configuration. Unknown arguments and output-write failures exit 1. Read the URL using authenticated repository access when required. Output:
 
 ```
 Install the relay-jobs skill using the Skills CLI:
@@ -210,31 +211,21 @@ Skill:
   https://github.com/alexgorbatchev/relay-jobs-cli/tree/main/skills/relay-jobs
 ```
 
+## `relay-jobs skill install <dir>`
+
+Download the skill with Git into `<dir>/relay-jobs` and print `installed: <path>`. Parent directories are created; an existing `relay-jobs` entry fails.
+
+## Help
+
 Every agent-mode help screen opens with ``ALERT: Agents must read `AGENT=1 relay-jobs skill` before using this tool.`` Human help omits `skill` and `completion` from its command tree; both still run.
 
 ## `relay-jobs help [command]`
 
 Print help for a command path. All public commands accept `--help`/`-h`.
 
-## `relay-jobs completion`
+## `relay-jobs completion <shell>`
 
-Print shell-completion help.
-
-## `relay-jobs completion bash`
-
-Print Bash completion. Accept `--no-descriptions` (bool, false).
-
-## `relay-jobs completion zsh`
-
-Print Zsh completion. Accept `--no-descriptions` (bool, false).
-
-## `relay-jobs completion fish`
-
-Print Fish completion. Accept `--no-descriptions` (bool, false).
-
-## `relay-jobs completion powershell`
-
-Print PowerShell completion. Accept `--no-descriptions` (bool, false).
+Print a completion script for `bash`, `elvish`, `fish`, `powershell`, or `zsh`. Without a supported shell, print help. Scripts generated by 1.0.x call a command this version does not have; generate them again.
 
 ## Contributing fixes
 
