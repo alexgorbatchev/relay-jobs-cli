@@ -1,32 +1,67 @@
 //! Helper processes: bounded by a context, with their output captured.
 
 use crate::{
-    context::{Context, block_on},
-    error::{Error, Result, exhausted},
+    context::{Context, block_on, runtime},
+    error::{Error, Result},
     paths,
 };
-use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+use rustix::process::{Pid, Resource, Rlimit, getrlimit, setrlimit};
+#[cfg(not(target_os = "linux"))]
+use std::sync::{PoisonError, RwLock, TryLockError};
 use std::{
     collections::BTreeMap,
     ffi::{CString, OsStr, OsString},
     io,
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, process::CommandExt},
     path::Path,
-    process::Stdio,
-    sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard},
+    process::{Command, ExitStatus, Stdio},
+    sync::{Arc, OnceLock},
+    task::Poll,
+    time::Duration,
 };
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    net::unix::pipe,
+    signal::unix::{Signal, SignalKind, signal},
+};
 
 /// Keeps a descriptor that is being created from reaching a child started at
-/// the same moment: some systems mark it close-on-exec only afterwards.
+/// the same moment, on systems that mark it close-on-exec only afterwards.
+#[cfg(not(target_os = "linux"))]
 static DESCRIPTORS: RwLock<()> = RwLock::new(());
 
 /// The limit on open files this process started with.
 static ORIGINAL_LIMIT: OnceLock<Rlimit> = OnceLock::new();
 
-/// Held while a descriptor is created and marked close-on-exec.
-pub fn creating() -> RwLockReadGuard<'static, ()> {
-    DESCRIPTORS.read().unwrap_or_else(PoisonError::into_inner)
+/// Creates a descriptor. Linux marks it close-on-exec as it creates it.
+#[cfg(target_os = "linux")]
+pub fn creating<T>(create: impl FnOnce() -> T) -> T {
+    create()
+}
+
+/// Creates a descriptor while no child is being started.
+#[cfg(not(target_os = "linux"))]
+pub fn creating<T>(create: impl FnOnce() -> T) -> T {
+    let _creating = DESCRIPTORS.read().unwrap_or_else(PoisonError::into_inner);
+    create()
+}
+
+/// Polls an operation that creates a descriptor, without ever waiting for a
+/// child that is being started.
+pub fn poll_creating<T>(
+    context: &mut std::task::Context<'_>,
+    poll: impl FnOnce(&mut std::task::Context<'_>) -> Poll<T>,
+) -> Poll<T> {
+    #[cfg(not(target_os = "linux"))]
+    let _creating = match DESCRIPTORS.try_read() {
+        Ok(creating) => creating,
+        Err(TryLockError::Poisoned(creating)) => creating.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            context.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+    };
+    poll(context)
 }
 
 /// Raises the limit on open files as far as this process may. Programs it
@@ -74,7 +109,7 @@ unsafe impl Send for Image {}
 unsafe impl Sync for Image {}
 
 impl Image {
-    fn new(command: &std::process::Command, arg0: &OsStr) -> io::Result<Self> {
+    fn new(command: &Command, arg0: &OsStr) -> io::Result<Self> {
         let text = |value: &OsStr| {
             CString::new(value.as_bytes()).map_err(|_| io::Error::from(rustix::io::Errno::INVAL))
         };
@@ -135,39 +170,87 @@ impl Image {
     }
 }
 
+/// A started program. Failures to watch it are found before it starts, so an
+/// error from [`spawn`] means that nothing is running.
+pub struct Child {
+    inner: std::process::Child,
+    exits: Signal,
+    /// Its standard error, when that is piped.
+    pub diagnostics: Option<pipe::Receiver>,
+}
+
+impl Child {
+    /// The process group the child leads, if it was started as a leader.
+    pub fn group(&self) -> Option<Pid> {
+        i32::try_from(self.inner.id()).ok().and_then(Pid::from_raw)
+    }
+
+    pub async fn wait(&mut self) -> io::Result<ExitStatus> {
+        loop {
+            if let Some(status) = self.inner.try_wait()? {
+                return Ok(status);
+            }
+            // Signals for several children may arrive as one.
+            let _ = tokio::time::timeout(EXIT_CHECK, self.exits.recv()).await;
+        }
+    }
+
+    pub fn kill(&mut self) -> io::Result<()> {
+        self.inner.kill()
+    }
+}
+
+/// How often a child is checked should its exit go unnoticed.
+const EXIT_CHECK: Duration = Duration::from_secs(1);
+
 /// Starts a command with default signal handling and the original limit on open
 /// files. A file that is not executable as it is fails to start, rather than
-/// being handed to a shell.
-pub fn spawn(
-    command: &mut tokio::process::Command,
-    arg0: &OsStr,
-) -> io::Result<tokio::process::Child> {
-    let image = Image::new(command.as_std(), arg0)?;
+/// being handed to a shell. Starting blocks until the program runs.
+pub fn spawn(command: &mut Command, arg0: &OsStr) -> io::Result<Child> {
+    let image = Image::new(command, arg0)?;
     // SAFETY: `exec` only makes async-signal-safe system calls on values
     // prepared before the fork.
     unsafe {
         command.pre_exec(move || Err(image.exec()));
     }
-    let _alone = DESCRIPTORS.write().unwrap_or_else(PoisonError::into_inner);
-    command.spawn()
+    let _runtime = runtime().enter();
+    let exits = signal(SignalKind::child())?;
+    let started = {
+        #[cfg(not(target_os = "linux"))]
+        let _alone = DESCRIPTORS.write().unwrap_or_else(PoisonError::into_inner);
+        command.spawn()
+    };
+    let mut inner = started?;
+    let piped = inner.stderr.take();
+    let diagnostics = match piped.map(|pipe| pipe::Receiver::from_owned_fd(pipe.into())) {
+        None => None,
+        Some(Ok(diagnostics)) => Some(diagnostics),
+        Some(Err(error)) => {
+            // It cannot be watched, so it must not run.
+            let _ = inner.kill();
+            let _ = inner.wait();
+            return Err(error);
+        }
+    };
+    Ok(Child {
+        inner,
+        exits,
+        diagnostics,
+    })
 }
 
 /// Starts building a command that resolves its program, and every program it
 /// runs itself, on the given search path.
-pub fn command(program: &OsStr, search: &OsStr) -> Result<tokio::process::Command> {
+pub fn command(program: &OsStr, search: &OsStr) -> Result<Command> {
     let path = paths::look_path(program, search)?;
-    let mut command = tokio::process::Command::new(&path);
+    let mut command = Command::new(&path);
     command.env("PATH", search).stdin(Stdio::null());
     Ok(command)
 }
 
 /// Names the program in a failure to start it.
 pub fn start_error(program: &OsStr, error: &io::Error) -> Error {
-    let failure = Error::path("fork/exec", Path::new(program), error);
-    if exhausted(error) || error.kind() == io::ErrorKind::WouldBlock {
-        return failure.exhausted();
-    }
-    failure
+    Error::path("fork/exec", Path::new(program), error)
 }
 
 pub struct Output {
@@ -214,56 +297,48 @@ pub fn output<S: AsRef<OsStr>>(
         Err(error) => return Output::failed(error),
     };
     command.args(args);
-    block_on(captured(context, command, program, capture))
+    captured(context, command, program, capture)
 }
 
-async fn captured(
-    context: &Context,
-    mut command: tokio::process::Command,
-    program: &OsStr,
-    capture: Capture,
-) -> Output {
-    let pipe = {
-        let _creating = creating();
-        io::pipe()
-    };
-    let spawned = pipe.and_then(|(reader, writer)| {
+fn captured(context: &Context, mut command: Command, program: &OsStr, capture: Capture) -> Output {
+    let mut start = || -> Result<_> {
+        let system = |error: io::Error| Error::system(&error);
+        let (reader, writer) = creating(io::pipe).map_err(system)?;
         if capture == Capture::Combined {
-            command.stderr(writer.try_clone()?);
+            let copy = creating(|| writer.try_clone()).map_err(system)?;
+            command.stderr(copy);
         } else {
             command.stderr(Stdio::null());
         }
         command.stdout(writer);
-        let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into())?;
-        Ok((reader, spawn(&mut command, program)))
-    });
-    let (mut reader, spawned) = match spawned {
-        Ok(spawned) => spawned,
-        Err(error) => return Output::failed(Error::system(&error)),
+        let _runtime = runtime().enter();
+        let reader = pipe::Receiver::from_owned_fd(reader.into()).map_err(system)?;
+        let child = spawn(&mut command, program)
+            .map_err(|error| start_error(command.get_program(), &error))?;
+        Ok((reader, child))
     };
-    let mut child = match spawned {
-        Ok(child) => child,
-        Err(error) => {
-            return Output::failed(start_error(command.as_std().get_program(), &error));
-        }
-    };
+    let started = start();
     // The command keeps its copies of the pipe's write end until it is dropped.
     drop(command);
+    let (mut reader, mut child) = match started {
+        Ok(started) => started,
+        Err(error) => return Output::failed(error),
+    };
     let mut data = Vec::new();
-    let finished = context
-        .run(async {
+    let status = block_on(async {
+        let finished = context.run(async {
             let (read, status) = tokio::join!(read_all(&mut reader, &mut data), child.wait());
             read.and(status)
-        })
-        .await;
-    let status = match finished {
-        Ok(status) => status,
-        Err(_) => {
-            // The child may have exited already; only its status matters.
-            let _ = child.start_kill();
-            child.wait().await
+        });
+        match finished.await {
+            Ok(status) => status,
+            Err(_) => {
+                // The child may have exited already; only its status matters.
+                let _ = child.kill();
+                child.wait().await
+            }
         }
-    };
+    });
     let result = match status {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => Err(Error::exit(status)),
@@ -336,6 +411,25 @@ mod tests {
     }
 
     #[test]
+    fn diagnostics_are_readable_and_children_lead_their_group() {
+        let search = paths::search_path();
+        let mut command = command(OsStr::new("sh"), &search).unwrap();
+        command
+            .args(["-c", "echo problem >&2; exit 5"])
+            .stderr(Stdio::piped())
+            .process_group(0);
+        let mut child = spawn(&mut command, OsStr::new("sh")).unwrap();
+        assert!(child.group().is_some());
+        let mut text = String::new();
+        let status = block_on(async {
+            let mut pipe = child.diagnostics.take().unwrap();
+            pipe.read_to_string(&mut text).await.unwrap();
+            child.wait().await.unwrap()
+        });
+        assert_eq!((text.as_str(), status.code()), ("problem\n", Some(5)));
+    }
+
+    #[test]
     fn files_without_an_interpreter_do_not_run() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("script");
@@ -361,17 +455,10 @@ mod tests {
         let mut command = command(OsStr::new("sh"), &search).unwrap();
         command.env_remove("HOME").env("ADDED", "x=y");
         command.args(["-c", "printf '%s:%s' \"${HOME-unset}\" \"$ADDED\""]);
-        let shown = block_on(captured(
-            &context,
-            command,
-            OsStr::new("sh"),
-            Capture::Stdout,
-        ));
+        let shown = captured(&context, command, OsStr::new("sh"), Capture::Stdout);
         assert_eq!(shown.text(), "unset:x=y");
         let invalid = output(&context, "sh", &["a\0b"], &search, Capture::Stdout);
         assert!(invalid.result.is_err());
-        let busy = io::Error::from_raw_os_error(libc::EAGAIN);
-        assert!(start_error(OsStr::new("x"), &busy).is(crate::error::Kind::Exhausted));
     }
 
     #[test]

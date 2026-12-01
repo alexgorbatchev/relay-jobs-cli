@@ -20,7 +20,7 @@ use crate::{
         sync::{Streams, sync_receive},
         worker::{self, Worker},
     },
-    paths, process,
+    log, paths, process,
 };
 use args::Parsed;
 use cli_command_kit::{Mode, clap::Command, render_help, write_completion, write_skill};
@@ -71,6 +71,7 @@ impl Session {
         // Checks and installations ran with the limit this process was given.
         process::raise_file_limit();
         context::prepare_service()?;
+        log::start_writer()?;
         Ok(tools)
     }
 }
@@ -94,6 +95,7 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> i32 {
     }
     let args: Vec<OsString> = args.into_iter().collect();
     let result = run(&mut session, &args);
+    log::flush();
     session.finish(result)
 }
 

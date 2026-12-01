@@ -829,13 +829,21 @@ fn a_transfer_outlives_its_expired_reservation() {
     let (input, writer) = std::io::pipe().unwrap();
     std::thread::scope(|scope| {
         // A real receiver waits for its peer's input while holding the lock.
-        let receiver = scope.spawn(|| {
-            let streams = Streams {
-                input: input.into(),
-                ..quiet()
-            };
-            let args = receiver_args(&["--server", "-r", ".", &record.workspace.clone()]);
-            sync_receive(&context, &worker.store, &request.id, &args, streams)
+        let workspace = record.workspace.clone();
+        let (worker, request, context) = (&worker, &request, &context);
+        let receiver = scope.spawn(move || {
+            let args = receiver_args(&["--server", "-r", ".", &workspace]);
+            loop {
+                let streams = Streams {
+                    input: input.try_clone().unwrap().into(),
+                    ..quiet()
+                };
+                match sync_receive(context, &worker.store, &request.id, &args, streams) {
+                    // The check below held the lock for a moment.
+                    Err(error) if error.is(Kind::LockBusy) => {}
+                    result => break result,
+                }
+            }
         });
         wait_for("the receiver", || {
             worker.store.workspace_lock(&request.source).is_err()

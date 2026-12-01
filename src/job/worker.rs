@@ -204,13 +204,6 @@ impl Worker {
         self.store.put(&record)?;
         let output = backend::start_execution(context, &self.binary, &self.store, id, &self.search);
         if let Err(error) = &output.result {
-            if error.is(Kind::Exhausted) {
-                // Nothing was launched, so the reservation still stands and the
-                // coordinator's next request starts it.
-                record.state = PREPARED.into();
-                self.store.put(&record)?;
-                return Err(error.clone());
-            }
             record.error = format!(
                 "execution submission uncertain: {error}: {}",
                 output.text().trim()
@@ -411,7 +404,7 @@ pub fn serve(context: &Context, socket: &Path, worker: &Arc<Worker>) -> Result<(
         context,
         socket,
         worker.retention.interval,
-        &handler(worker),
+        &handler(worker).into(),
         || Ok(()),
         Arc::new(move |context, now| cleaner.cleanup(context, now)),
     )

@@ -11,7 +11,7 @@ use super::{
 use crate::{
     context::{Context, block_on, blocking},
     durable::TemporaryDirectory,
-    error::{Error, Kind, Result},
+    error::{Error, Result},
     json::Shaped,
     paths, process,
 };
@@ -20,13 +20,14 @@ use rustix::io::FdFlags;
 use serde::Serialize;
 use std::{
     ffi::{OsStr, OsString},
-    os::fd::AsFd,
+    fs::File,
+    os::{fd::AsFd, unix::process::CommandExt},
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Command, Stdio},
     sync::{Mutex as StdMutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, Semaphore, SemaphorePermit, oneshot, watch};
+use tokio::sync::{Mutex, oneshot, watch};
 
 pub struct Transport {
     pub config: WorkerConfig,
@@ -36,36 +37,21 @@ pub struct Transport {
     pub search: OsString,
     link: Mutex<Option<Link>>,
     occupancy: StdMutex<Occupancy>,
-    probes: Semaphore,
 }
 
 /// What waiting jobs last learned about a worker's slots.
 #[derive(Default)]
 struct Occupancy {
+    /// Set while the worker's latest answer was that it is full.
     full_until: Option<Instant>,
-    probing: bool,
-}
-
-/// The worker had no free slot a moment ago.
-#[derive(Debug)]
-pub struct Full;
-
-/// A waiting job's turn to ask a worker that was last found full.
-pub struct Probe<'a>(&'a Transport);
-
-impl Drop for Probe<'_> {
-    fn drop(&mut self) {
-        self.0.occupancy().probing = false;
-    }
+    /// One job is asking again on behalf of the others.
+    asking: bool,
 }
 
 /// How long a stopped tunnel may take to exit and close its diagnostics. A
 /// process ssh started may keep them open for as long as it lives.
 const STOP_LIMIT: Duration = Duration::from_secs(5);
 const DRAIN_LIMIT: Duration = Duration::from_secs(1);
-
-/// Simultaneous availability probes of one worker.
-const MAX_PROBES: usize = 64;
 
 struct Link {
     rpc: Rpc,
@@ -96,13 +82,20 @@ impl Tunnel {
         }
     }
 
+    /// Ends the process and removes its sockets.
     async fn stop(mut self) {
         // The process may have exited already.
         let _ = self.kill.send(());
         // Dropping the sender's side ends the wait even if its task failed.
         let ended = self.finished.wait_for(Option::is_some);
         let _ = tokio::time::timeout(STOP_LIMIT, ended).await;
+        discard(self.directory).await;
     }
+}
+
+/// Drops a value whose removal touches the filesystem.
+async fn discard<T: Send + 'static>(value: T) {
+    blocking(move || drop(value)).await;
 }
 
 impl Transport {
@@ -113,7 +106,6 @@ impl Transport {
             search,
             link: Mutex::new(None),
             occupancy: StdMutex::default(),
-            probes: Semaphore::new(MAX_PROBES),
         }
     }
 
@@ -123,38 +115,34 @@ impl Transport {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Records whether the worker had no free slot.
+    /// Records a probe's outcome: whether the worker is full, or false when
+    /// that is not known.
     pub fn note_occupancy(&self, full: bool) {
-        self.occupancy().full_until = full.then(|| Instant::now() + POLL_INTERVAL);
-    }
-
-    /// Whether a waiting job may ask for a slot. Once the worker was found full,
-    /// one job asks per polling interval on behalf of all of them.
-    pub fn may_ask(&self) -> Result<Option<Probe<'_>>, Full> {
-        let mut occupancy = self.occupancy();
-        let Some(until) = occupancy.full_until else {
-            return Ok(None);
+        *self.occupancy() = Occupancy {
+            full_until: full.then(|| Instant::now() + POLL_INTERVAL),
+            asking: false,
         };
-        if occupancy.probing || Instant::now() < until {
-            return Err(Full);
-        }
-        occupancy.probing = true;
-        Ok(Some(Probe(self)))
     }
 
-    /// Waits for a turn to probe, before any availability budget starts.
-    pub async fn probe_turn(&self) -> Option<SemaphorePermit<'_>> {
-        // The semaphore is never closed.
-        self.probes.acquire().await.ok()
+    /// Whether a waiting job may ask for a slot. A full worker is asked by one
+    /// job per polling interval, and the others wait for its answer. They ask
+    /// for themselves when it does not come within another interval.
+    pub fn may_ask(&self) -> bool {
+        let mut occupancy = self.occupancy();
+        let now = Instant::now();
+        match occupancy.full_until {
+            Some(until) if now < until => false,
+            Some(_) if !occupancy.asking => {
+                occupancy.asking = true;
+                occupancy.full_until = Some(now + POLL_INTERVAL);
+                true
+            }
+            _ => true,
+        }
     }
 
     /// Connects, or reuses a live connection. Without a deadline of its own the
     /// attempt is bounded by the availability budget.
-    pub fn connect(&self, context: &Context) -> Result<Rpc> {
-        block_on(self.connected(context))
-    }
-
-    /// Connects from a task.
     pub async fn connected(&self, context: &Context) -> Result<Rpc> {
         let bounded = match context.deadline() {
             Some(_) => context.child(),
@@ -169,7 +157,7 @@ impl Transport {
             if !dead {
                 return Ok(live.rpc.clone());
             }
-            *link = None;
+            discard(link.take()).await;
         }
         let opened = if self.config.host.is_empty() {
             Link {
@@ -187,7 +175,8 @@ impl Transport {
             .into_iter()
             .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()))
             .unwrap_or_else(|| "/tmp".into());
-        let directory = TemporaryDirectory::create(Path::new(&base), "rj-")?;
+        let directory =
+            blocking(move || TemporaryDirectory::create(Path::new(&base), "rj-")).await?;
         let (kill, killed) = oneshot::channel();
         let (finish, finished) = watch::channel(None);
         let mut tunnel = Tunnel {
@@ -195,38 +184,48 @@ impl Transport {
             kill,
             finished,
         };
-        let configuration = |error: Error| match error.kind() {
-            Kind::Exhausted => error,
-            _ => Error::api(422, format!("SSH configuration: {error}")),
-        };
-        let mut command =
-            process::command(OsStr::new("ssh"), &self.search).map_err(configuration)?;
+        let configuration = |error: Error| Error::api(422, format!("SSH configuration: {error}"));
         let remaining = context.deadline().map_or(self.timeout, |at| {
             at.saturating_duration_since(Instant::now())
         });
         let mut forward = OsString::from(tunnel.socket());
         forward.push(":");
         forward.push(&self.config.socket);
-        command
-            .arg("-M")
-            .arg("-S")
-            .arg(tunnel.master())
-            .args(["-N", "-o", "BatchMode=yes", "-o"])
-            .arg(format!("ConnectTimeout={}", remaining.as_secs() + 1))
-            .args(["-o", "ConnectionAttempts=1"])
-            .args(["-o", "ServerAliveInterval=5"])
-            .args(["-o", "ServerAliveCountMax=1"])
-            .args(["-o", "ExitOnForwardFailure=yes"])
-            .arg("-L")
-            .arg(forward)
-            .arg(&self.config.host)
-            .env("LC_ALL", "C")
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let ssh = OsStr::new("ssh");
-        let mut child = process::spawn(&mut command, ssh)
-            .map_err(|error| configuration(process::start_error(ssh, &error)))?;
-        let mut diagnostics = child.stderr.take();
+        let args = [
+            "-M".into(),
+            "-S".into(),
+            tunnel.master().into(),
+            "-N".into(),
+            "-o".into(),
+            "BatchMode=yes".into(),
+            "-o".into(),
+            OsString::from(format!("ConnectTimeout={}", remaining.as_secs() + 1)),
+            "-o".into(),
+            "ConnectionAttempts=1".into(),
+            "-o".into(),
+            "ServerAliveInterval=5".into(),
+            "-o".into(),
+            "ServerAliveCountMax=1".into(),
+            "-o".into(),
+            "ExitOnForwardFailure=yes".into(),
+            "-L".into(),
+            forward,
+            self.config.host.clone().into(),
+        ];
+        let search = self.search.clone();
+        let mut child = blocking(move || {
+            let ssh = OsStr::new("ssh");
+            let mut command = process::command(ssh, &search)?;
+            command
+                .args(args)
+                .env("LC_ALL", "C")
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            process::spawn(&mut command, ssh).map_err(|error| process::start_error(ssh, &error))
+        })
+        .await
+        .map_err(configuration)?;
+        let mut diagnostics = child.diagnostics.take();
         tokio::spawn(async move {
             let mut tail = Tail::default();
             {
@@ -240,7 +239,7 @@ impl Transport {
                         _ = child.wait() => {}
                         _ = killed => {
                             // It may have exited between the request and the kill.
-                            let _ = child.start_kill();
+                            let _ = child.kill();
                             let _ = child.wait().await;
                         }
                     }
@@ -265,13 +264,20 @@ impl Transport {
         loop {
             tokio::select! {
                 biased;
-                text = tunnel.exited() => return Err(ssh_failure(text.trim())),
+                text = tunnel.exited() => {
+                    discard(tunnel).await;
+                    return Err(ssh_failure(text.trim()));
+                }
                 error = context.done() => {
                     tunnel.stop().await;
                     return Err(error);
                 }
                 () = tokio::time::sleep(Duration::from_millis(10)) => {
-                    if std::fs::exists(&socket).unwrap_or(false) {
+                    if blocking({
+                        let socket = socket.clone();
+                        move || std::fs::exists(socket).unwrap_or(false)
+                    })
+                    .await {
                         return Ok(Link { rpc: Rpc::new(socket), tunnel: Some(tunnel) });
                     }
                 }
@@ -319,16 +325,6 @@ impl Transport {
         Ok(health)
     }
 
-    pub fn call<I: Serialize, T: Shaped>(
-        &self,
-        context: &Context,
-        method: Method,
-        target: &str,
-        input: Option<&I>,
-    ) -> Result<T> {
-        block_on(self.fetch(context, method, target, input))
-    }
-
     /// Calls from a task.
     pub async fn fetch<I: Serialize, T: Shaped>(
         &self,
@@ -339,11 +335,6 @@ impl Transport {
     ) -> Result<T> {
         let rpc = self.connected(context).await?;
         rpc.fetch(context, method, target, input).await
-    }
-
-    /// Posts without a request body and ignores the reply's content.
-    pub fn post(&self, context: &Context, target: &str) -> Result<()> {
-        block_on(self.notify(context, target))
     }
 
     /// Posts from a task.
@@ -426,13 +417,6 @@ fn health_target(request: &Request) -> String {
     format!("/health?{}", query.finish())
 }
 
-/// How rsync reports that the system refused it a process or descriptor.
-const PRESSURE: [&str; 3] = [
-    "Resource temporarily unavailable",
-    "Cannot allocate memory",
-    "Too many open files",
-];
-
 /// Runs a synchronization in its own process group, which is killed when the
 /// context ends. Its child keeps the guard locked even if this process dies.
 pub async fn run_sync(
@@ -444,70 +428,66 @@ pub async fn run_sync(
 ) -> Result<()> {
     let failed =
         |error: Error, text: &str| error.map(|why| format!("sync failed: {why}: {}", text.trim()));
-    let start = || -> Result<_> {
-        let mut command = process::command(program, search)?;
+    let (program, args) = (program.to_owned(), args.to_vec());
+    let search = search.to_owned();
+    let inherited = match guard {
+        Some(guard) => Some(guard.share().map_err(|error| Error::system(&error))?),
+        None => None,
+    };
+    context.check().map_err(|error| failed(error, ""))?;
+    let started = blocking(move || {
+        let mut command = process::command(&program, &search)?;
         command
             .args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .process_group(0);
-        if let Some(guard) = guard {
-            share_lock(&mut command, guard)?;
+        if let Some(descriptor) = inherited {
+            inherit(&mut command, descriptor);
         }
-        context.check()?;
-        Ok(command)
-    };
-    let mut command = start().map_err(|error| failed(error, ""))?;
+        process::spawn(&mut command, &program)
+            .map_err(|error| process::start_error(&program, &error))
+    });
+    let mut child = started.await.map_err(|error| failed(error, ""))?;
+    let group = child.group();
+    let mut diagnostics = child.diagnostics.take();
     let mut tail = Tail::default();
-    let result = async {
-        let mut child = process::spawn(&mut command, program)
-            .map_err(|error| process::start_error(program, &error))?;
-        let group = child
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .and_then(rustix::process::Pid::from_raw);
-        let mut diagnostics = child.stderr.take();
-        let drained = async {
-            if let Some(reader) = diagnostics.as_mut() {
-                tail.drain(reader).await;
-            }
-        };
-        let exited = async {
-            match context.run(child.wait()).await {
-                Ok(status) => status,
-                Err(_) => {
-                    if let Some(group) = group {
-                        // The group may have exited already.
-                        let _ = rustix::process::kill_process_group(
-                            group,
-                            rustix::process::Signal::KILL,
-                        );
-                    }
-                    child.wait().await
+    let drained = async {
+        if let Some(reader) = diagnostics.as_mut() {
+            tail.drain(reader).await;
+        }
+    };
+    let exited = async {
+        match context.run(child.wait()).await {
+            Ok(status) => status,
+            Err(_) => {
+                if let Some(group) = group {
+                    // The group may have exited already.
+                    let _ =
+                        rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
                 }
+                child.wait().await
             }
-        };
-        let ((), status) = tokio::join!(drained, exited);
-        match status {
-            Ok(status) if status.success() => Ok(()),
-            Ok(status) => Err(Error::exit(status)),
-            Err(error) => Err(Error::system(&error)),
         }
-    }
-    .await;
+    };
+    let ((), status) = tokio::join!(drained, exited);
+    let result = match status {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(Error::exit(status)),
+        Err(error) => Err(Error::system(&error)),
+    };
     let text = tail.text();
-    result.map_err(|error| {
-        let error = failed(error, &text);
-        if PRESSURE.iter().any(|sign| text.contains(sign)) {
-            return error.exhausted();
-        }
-        error
-    })
+    result.map_err(|error| failed(error, &text))
 }
 
 /// Lets a child inherit a held lock.
-pub fn share_lock(command: &mut tokio::process::Command, guard: &Lock) -> Result<()> {
+pub fn share_lock(command: &mut Command, guard: &Lock) -> Result<()> {
     let descriptor = guard.share().map_err(|error| Error::system(&error))?;
+    inherit(command, descriptor);
+    Ok(())
+}
+
+fn inherit(command: &mut Command, descriptor: File) {
     // SAFETY: the closure runs between fork and exec and only makes one
     // fcntl system call on a descriptor it owns, which is async-signal-safe.
     unsafe {
@@ -516,7 +496,6 @@ pub fn share_lock(command: &mut tokio::process::Command, guard: &Lock) -> Result
             Ok(())
         });
     }
-    Ok(())
 }
 
 pub fn shell_quote(text: &str) -> String {
@@ -626,17 +605,5 @@ mod tests {
         ))
         .unwrap_err();
         assert_eq!(killed.message(), "sync failed: signal: killed: ");
-        let refused = block_on(run_sync(
-            &context,
-            OsStr::new("sh"),
-            &process::arguments([
-                "-c",
-                "echo 'rsync: fork: Resource temporarily unavailable (11)' >&2; exit 14",
-            ]),
-            &search,
-            None,
-        ))
-        .unwrap_err();
-        assert!(refused.is(Kind::Exhausted), "{refused}");
     }
 }

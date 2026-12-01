@@ -197,6 +197,32 @@ impl Rpc {
         (written, result)
     }
 
+    /// Reads one chunk of a log from a task; what arrived before a failure is
+    /// returned with it.
+    pub async fn read_log(
+        &self,
+        context: &Context,
+        id: &str,
+        stream: &str,
+        offset: u64,
+    ) -> (Vec<u8>, Result<()>) {
+        let target = format!("/jobs/{id}/log?stream={stream}&offset={offset}");
+        let mut data = Vec::new();
+        let read = async |status: StatusCode, mut reply: Incoming| {
+            log_status(status, &format!("read {stream}"))?;
+            while let Some(frame) = reply.frame().await {
+                if let Some(chunk) = frame.map_err(body_error)?.data_ref() {
+                    data.extend_from_slice(chunk);
+                }
+            }
+            Ok(())
+        };
+        let result = self
+            .send(context, Method::GET, &target, String::new(), read)
+            .await;
+        (data, result)
+    }
+
     pub fn log_size(&self, context: &Context, id: &str, stream: &str) -> Result<u64> {
         let target = format!("/jobs/{id}/log?stream={stream}&offset=0");
         block_on(self.bounded(context, &Method::HEAD, &target, async {
@@ -292,11 +318,9 @@ impl Rpc {
         let system = sources(error).find_map(|source| source.downcast_ref::<io::Error>());
         if error.is_connect() {
             let why = system.map_or_else(|| error.to_string(), connect_reason);
-            // A full backlog also reports that it would block.
+            // A full backlog is the peer's, unlike a missing descriptor.
             let kind = match system {
-                Some(error) if exhausted(error) || error.kind() == io::ErrorKind::WouldBlock => {
-                    Kind::Exhausted
-                }
+                Some(error) if exhausted(error) => Kind::Exhausted,
                 _ => Kind::Dial,
             };
             return Error::of(kind, format!("dial unix {socket}: connect: {why}"));
@@ -385,8 +409,7 @@ impl tower_service::Service<Uri> for Connector {
             let path: &Path = &socket;
             let mut connecting = std::pin::pin!(UnixStream::connect(path));
             let stream = std::future::poll_fn(|context| {
-                let _creating = process::creating();
-                connecting.as_mut().poll(context)
+                process::poll_creating(context, |context| connecting.as_mut().poll(context))
             });
             Ok(Stream(TokioIo::new(stream.await?)))
         })

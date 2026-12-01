@@ -9,7 +9,7 @@ use super::{
     worker::Worker,
 };
 use crate::{
-    context::Context,
+    context::{Context, blocking},
     duration::Span,
     error::{Error, Kind, Result},
     paths,
@@ -17,8 +17,10 @@ use crate::{
 };
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub const STREAMS: [&str; 2] = ["stdout", "stderr"];
@@ -156,33 +158,17 @@ impl Worker {
 impl Coordinator {
     /// Appends a bounded batch of a job's new output to the coordinator's copy.
     /// Fails with [`Kind::LogsPending`] while more may remain.
-    pub fn copy_logs(&self, context: &Context, record: &Record) -> Result<()> {
+    pub async fn copy_logs(self: &Arc<Self>, context: &Context, record: &Record) -> Result<()> {
         let mut pending = false;
         for stream in STREAMS {
-            let path = self.store.path(record.id(), stream);
-            let mut copy = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(&path)
-                .map_err(|error| Error::path("open", &path, &error))?;
-            let offset = copy
-                .metadata()
-                .map_err(|error| Error::path("stat", &path, &error))?
-                .len();
+            let copy = self.store.path(record.id(), stream);
             let copied = if record.worker == "local" {
-                match self.copy_local(record, stream, offset, &mut copy)? {
-                    Some(copied) => copied,
-                    None => continue,
-                }
+                let source = self.local.store.path(record.id(), stream);
+                blocking(move || copy_local(&source, &copy)).await?
             } else {
-                self.copy_remote(context, record, stream, offset, &mut copy)?
+                self.copy_remote(context, record, stream, copy).await?
             };
             pending |= copied >= MAX_LOG_BATCH;
-            if copied > 0 {
-                copy.sync_all()
-                    .map_err(|error| Error::path("sync", &path, &error))?;
-            }
         }
         if pending {
             return Err(Error::logs_pending());
@@ -190,38 +176,26 @@ impl Coordinator {
         Ok(())
     }
 
-    fn copy_local(
-        &self,
-        record: &Record,
-        stream: &str,
-        offset: u64,
-        copy: &mut File,
-    ) -> Result<Option<u64>> {
-        let path = self.local.store.path(record.id(), stream);
-        let mut source = match File::open(&path) {
-            Ok(source) => source,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(Error::path("open", &path, &error)),
-        };
-        let failed = |error: io::Error| Error::path("read", &path, &error);
-        source.seek(SeekFrom::Start(offset)).map_err(failed)?;
-        io::copy(&mut source.take(MAX_LOG_BATCH), copy)
-            .map(Some)
-            .map_err(failed)
-    }
-
-    fn copy_remote(
+    async fn copy_remote(
         &self,
         context: &Context,
         record: &Record,
         stream: &str,
-        start: u64,
-        copy: &mut File,
+        copy: PathBuf,
     ) -> Result<u64> {
-        let rpc = self.worker(record)?.connect(context)?;
+        let path = copy.clone();
+        let start = blocking(move || copy_size(&path)).await?;
+        let rpc = self.worker(record)?.connected(context).await?;
         let mut copied = 0;
         while copied < MAX_LOG_BATCH {
-            let (count, result) = rpc.log(context, record.id(), stream, start + copied, copy);
+            let (data, result) = rpc
+                .read_log(context, record.id(), stream, start + copied)
+                .await;
+            let count = data.len() as u64;
+            if count > 0 {
+                let path = copy.clone();
+                blocking(move || append(&path, &data)).await?;
+            }
             result?;
             copied += count;
             if count < LOG_CHUNK {
@@ -232,20 +206,76 @@ impl Coordinator {
     }
 
     /// Tells the worker that its output is safe to expire, and records it.
-    pub fn acknowledge_logs(&self, context: &Context, record: &Record) -> Result<()> {
+    pub async fn acknowledge_logs(
+        self: &Arc<Self>,
+        context: &Context,
+        record: &Record,
+    ) -> Result<()> {
         if record.logs_collected || record.worker.is_empty() {
             return Ok(());
         }
-        let id = record.id();
+        let id = record.id().to_owned();
         if record.worker == "local" {
-            self.local.collect_logs(id)?;
+            let (local, id) = (self.local.clone(), id.clone());
+            blocking(move || local.collect_logs(&id)).await?;
         } else {
             self.worker(record)?
-                .post(context, &format!("/jobs/{id}/collected"))?;
+                .notify(context, &format!("/jobs/{id}/collected"))
+                .await?;
         }
-        let _lock = self.store.record_lock(id)?;
-        let mut record = self.store.get(id)?;
-        record.logs_collected = true;
-        self.store.replace(&record)
+        let store = self.store.clone();
+        blocking(move || {
+            let _lock = store.record_lock(&id)?;
+            let mut record = store.get(&id)?;
+            record.logs_collected = true;
+            store.replace(&record)
+        })
+        .await
     }
+}
+
+fn open_copy(path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|error| Error::path("open", path, &error))
+}
+
+fn size(file: &File, path: &Path) -> Result<u64> {
+    file.metadata()
+        .map(|info| info.len())
+        .map_err(|error| Error::path("stat", path, &error))
+}
+
+fn copy_size(path: &Path) -> Result<u64> {
+    size(&open_copy(path)?, path)
+}
+
+/// Adds output to a copy and makes it durable.
+fn append(path: &Path, data: &[u8]) -> Result<()> {
+    let mut copy = open_copy(path)?;
+    copy.write_all(data)
+        .map_err(|error| Error::path("write", path, &error))?;
+    copy.sync_all()
+        .map_err(|error| Error::path("sync", path, &error))
+}
+
+fn copy_local(source_path: &Path, path: &Path) -> Result<u64> {
+    let mut copy = open_copy(path)?;
+    let offset = size(&copy, path)?;
+    let mut source = match File::open(source_path) {
+        Ok(source) => source,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(Error::path("open", source_path, &error)),
+    };
+    let failed = |error: io::Error| Error::path("read", source_path, &error);
+    source.seek(SeekFrom::Start(offset)).map_err(failed)?;
+    let copied = io::copy(&mut source.take(MAX_LOG_BATCH), &mut copy).map_err(failed)?;
+    if copied > 0 {
+        copy.sync_all()
+            .map_err(|error| Error::path("sync", path, &error))?;
+    }
+    Ok(copied)
 }

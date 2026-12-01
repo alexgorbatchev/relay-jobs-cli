@@ -83,8 +83,7 @@ pub fn short_dir() -> TempDir {
 
 pub fn write_tool(path: &Path, script: &str) {
     // A child started meanwhile would hold the file open and keep it from running.
-    let _creating = relay_jobs::process::creating();
-    fs::write(path, script).unwrap();
+    relay_jobs::process::creating(|| fs::write(path, script)).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
@@ -239,7 +238,11 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub fn new(handler: Handler) -> Self {
-        Self::serving(move |context, socket| server::serve(context, socket, &handler, || Ok(())))
+        Self::service(handler.into())
+    }
+
+    pub fn service(service: server::Service) -> Self {
+        Self::serving(move |context, socket| server::serve(context, socket, &service, || Ok(())))
     }
 
     pub fn worker(worker: &Arc<Worker>) -> Self {
@@ -312,11 +315,14 @@ pub fn worker_config(name: &str, socket: &str, labels: &[&str]) -> WorkerConfig 
     }
 }
 
+/// Configuration with an availability budget that a loaded machine keeps.
 pub fn workers_config(workers: Vec<WorkerConfig>) -> Config {
-    Config {
+    let mut config = Config {
         workers,
         ..Config::default()
-    }
+    };
+    config.coordinator.worker_timeout = Some("30s".into());
+    config
 }
 
 /// A coordinator that is closed, with its fallback executions stopped, when it

@@ -1,7 +1,7 @@
 //! Source synchronization into a reserved workspace.
 
 use super::{
-    model::{OVERLOADED, PREPARED, Record},
+    model::{PREPARED, Record},
     store::{Lock, Store},
     transport::{Transport, share_lock},
 };
@@ -51,11 +51,7 @@ async fn renew(context: &Context, transport: &Transport, record: &Record) -> Res
     let renewed: Record = transport
         .fetch(context, Method::POST, "/jobs", Some(&record.request))
         .await
-        .map_err(|error| {
-            let overloaded = error.api_status() == Some(OVERLOADED);
-            let error = error.context("renew source-sync reservation");
-            if overloaded { error.exhausted() } else { error }
-        })?;
+        .map_err(|error| error.context("renew source-sync reservation"))?;
     if renewed.state != PREPARED {
         return Err(Error::new(format!(
             "source-sync reservation is {}",
@@ -120,7 +116,7 @@ pub fn sync_receive(
     }
     let receiver = |error: Error| error.context("rsync receiver");
     context.check().map_err(receiver)?;
-    let mut command = tokio::process::Command::new(rsync);
+    let mut command = std::process::Command::new(rsync);
     command
         .args(args)
         .current_dir(&record.workspace)
@@ -128,14 +124,14 @@ pub fn sync_receive(
         .stdout(streams.output)
         .stderr(streams.errors);
     share_lock(&mut command, &guard)?;
+    let mut child = process::spawn(&mut command, rsync.as_os_str())
+        .map_err(|error| receiver(process::start_error(rsync.as_os_str(), &error)))?;
     block_on(async {
-        let mut child = process::spawn(&mut command, rsync.as_os_str())
-            .map_err(|error| receiver(process::start_error(rsync.as_os_str(), &error)))?;
         let status = match context.run(child.wait()).await {
             Ok(status) => status,
             Err(_) => {
                 // It may exit on its own meanwhile; only its status matters.
-                let _ = child.start_kill();
+                let _ = child.kill();
                 child.wait().await
             }
         };

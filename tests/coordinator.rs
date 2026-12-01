@@ -13,7 +13,7 @@ use relay_jobs::{
         logs::MAX_LOG_BATCH,
         model::{Health, PROTOCOL, Record, Request, Spec, WorkerReceipt, new_id, workspace_key},
         rpc::Rpc,
-        server::{Handler, Response},
+        server::{self, Handler, Response},
         worker,
     },
 };
@@ -75,8 +75,8 @@ fn warm_workers_come_first_and_restarts_adopt_running_jobs() {
             .join(workspace_key(&request.source)),
     )
     .unwrap();
-    first.submit(&first.context, &request).unwrap();
-    first.submit(&first.context, &request).unwrap();
+    block_on(first.submit(&first.context, &request)).unwrap();
+    block_on(first.submit(&first.context, &request)).unwrap();
     let record = wait(|| first.store.get(&request.id), &["succeeded"]);
     assert_eq!(record.worker, "b");
     let out = fs::read(first.store.path(&request.id, "stdout")).unwrap();
@@ -89,7 +89,7 @@ fn warm_workers_come_first_and_restarts_adopt_running_jobs() {
         "-c".into(),
         "echo run >> count; printf once; sleep .5".into(),
     ];
-    first.submit(&first.context, &second).unwrap();
+    block_on(first.submit(&first.context, &second)).unwrap();
     wait(|| first.store.get(&second.id), &["running"]);
     drop(first);
     let resumed = coordinator(&state, workers());
@@ -104,7 +104,7 @@ fn warm_workers_come_first_and_restarts_adopt_running_jobs() {
     let mut bad = other.request(&["true"]);
     bad.spec.requires = vec!["nonexistent-relay-jobs-tool".into()];
     bad.spec.unavailable = "local".into();
-    resumed.submit(&resumed.context, &bad).unwrap();
+    block_on(resumed.submit(&resumed.context, &bad)).unwrap();
     let record = wait(|| resumed.store.get(&bad.id), &["failed"]);
     assert!(record.error.contains("missing tools"), "{record:?}");
 }
@@ -123,7 +123,7 @@ fn offline_jobs_fail_or_fall_back_as_asked() {
         let source = Source::new();
         let mut request = source.request(&["printf", "fallback"]);
         request.spec.unavailable = policy.into();
-        offline.submit(&offline.context, &request).unwrap();
+        block_on(offline.submit(&offline.context, &request)).unwrap();
         let record = wait(|| offline.store.get(&request.id), &[want]);
         if policy == "local" {
             assert_eq!(record.worker, "local");
@@ -152,14 +152,14 @@ fn local_fallback_queues_and_cancels() {
     let (first_source, second_source) = (Source::new(), Source::new());
     let mut first = first_source.request(&["sleep", "60"]);
     first.spec.unavailable = "local".into();
-    local.submit(&local.context, &first).unwrap();
+    block_on(local.submit(&local.context, &first)).unwrap();
     wait(|| local.store.get(&first.id), &["running"]);
     let mut second = second_source.request(&["printf", "queued fallback"]);
     second.spec.unavailable = "local".into();
-    local.submit(&local.context, &second).unwrap();
+    block_on(local.submit(&local.context, &second)).unwrap();
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(local.store.get(&second.id).unwrap().state, "queued");
-    let canceled = local.cancel(&background(), &first.id).unwrap();
+    let canceled = block_on(local.cancel(&background(), &first.id)).unwrap();
     assert_eq!(canceled.state, "canceled");
     let record = wait(|| local.store.get(&second.id), &["succeeded"]);
     assert_eq!(record.worker, "local");
@@ -194,7 +194,7 @@ fn a_lost_start_reply_is_never_replayed() {
     let source = Source::new();
     let mut request = source.request(&["sh", "-c", "printf execution >> count; sleep .1"]);
     request.spec.unavailable = "local".into();
-    coordinator.submit(&coordinator.context, &request).unwrap();
+    block_on(coordinator.submit(&coordinator.context, &request)).unwrap();
     let record = wait(|| coordinator.store.get(&request.id), &["succeeded"]);
     assert_eq!(record.worker, "first");
     let count = fs::read(Path::new(&record.workspace).join("count")).unwrap();
@@ -222,13 +222,13 @@ fn cancellation_survives_a_lost_connection_and_a_restart() {
     let first = coordinator(&state, config());
     let source = Source::new();
     let running = source.request(&["sleep", "60"]);
-    first.submit(&first.context, &running).unwrap();
+    block_on(first.submit(&first.context, &running)).unwrap();
     wait(|| first.store.get(&running.id), &["running"]);
     let queued = source.request(&["sleep", "60"]);
-    first.submit(&first.context, &queued).unwrap();
+    block_on(first.submit(&first.context, &queued)).unwrap();
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(first.store.get(&queued.id).unwrap().state, "queued");
-    let canceled = first.cancel(&background(), &queued.id).unwrap();
+    let canceled = block_on(first.cancel(&background(), &queued.id)).unwrap();
     assert_eq!(canceled.state, "canceled");
     // Break the connection after execution began. The request stays durable.
     let offline = endpoint.socket.with_extension("offline");
@@ -238,7 +238,7 @@ fn cancellation_survives_a_lost_connection_and_a_restart() {
     }
     let error = loop {
         // A kept connection may still carry the first attempt.
-        match first.cancel(&background(), &running.id) {
+        match block_on(first.cancel(&background(), &running.id)) {
             Err(error) => break Some(error),
             Ok(record) if record.state == "canceled" => break None,
             Ok(_) => {}
@@ -256,9 +256,9 @@ fn cancellation_survives_a_lost_connection_and_a_restart() {
     let resumed = coordinator(&state, config());
     resumed.start(&resumed.context).unwrap();
     wait(|| resumed.store.get(&running.id), &["canceled"]);
-    let missing = resumed.cancel(&background(), &new_id()).unwrap_err();
+    let missing = block_on(resumed.cancel(&background(), &new_id())).unwrap_err();
     assert!(missing.is(Kind::NotFound));
-    resumed.cancel(&background(), &queued.id).unwrap();
+    block_on(resumed.cancel(&background(), &queued.id)).unwrap();
 }
 
 #[test]
@@ -414,7 +414,7 @@ fn dispatch_failures_stay_on_one_side_of_execution() {
         if denied {
             mode(source.path(), 0o000);
         }
-        coordinator.submit(&coordinator.context, &request).unwrap();
+        block_on(coordinator.submit(&coordinator.context, &request)).unwrap();
         let want = match mode_name {
             "reserve connection lost" | "busy at reservation" => "succeeded",
             "local launch rejected" => "lost",
@@ -465,7 +465,7 @@ fn ssh_configuration_failures_never_run_locally() {
     let source = Source::new();
     let mut request = source.request(&["true"]);
     request.spec.unavailable = "local".into();
-    coordinator.submit(&background(), &request).unwrap();
+    block_on(coordinator.submit(&background(), &request)).unwrap();
     let record = wait(|| coordinator.store.get(&request.id), &["failed"]);
     assert_eq!(
         record.error,
@@ -493,7 +493,7 @@ fn the_api_validates_and_reports() {
         vec![worker_config("worker", &worker_api.socket_text(), &[])],
     );
     let context = background();
-    let api = Endpoint::new(coordinator::handler(&coordinator, &coordinator.context));
+    let api = Endpoint::service(coordinator::handler(&coordinator, &coordinator.context));
     let rpc = Rpc::new(&api.socket);
     let workers: Vec<WorkerReceipt> = rpc.get(&context, "/workers").unwrap();
     assert_eq!(workers.len(), 1);
@@ -584,13 +584,13 @@ fn unreadable_state_stops_recovery_and_submission() {
     let blocked = dir.path().join("blocked");
     fs::write(&blocked, "").unwrap();
     let unreadable = coordinator(&blocked, vec![]);
-    assert!(unreadable.submit(&unreadable.context, &request).is_err());
+    assert!(block_on(unreadable.submit(&unreadable.context, &request)).is_err());
     assert!(unreadable.start(&unreadable.context).is_err());
     assert!(unreadable.list().is_err());
     let corrupt = coordinator(&dir.path().join("corrupt"), vec![]);
     fs::create_dir_all(corrupt.store.path(&request.id, "")).unwrap();
     fs::write(corrupt.store.path(&request.id, "record.json"), "corrupt").unwrap();
-    assert!(corrupt.submit(&corrupt.context, &request).is_err());
+    assert!(block_on(corrupt.submit(&corrupt.context, &request)).is_err());
     if root_user() {
         return;
     }
@@ -611,23 +611,24 @@ fn unreadable_state_stops_recovery_and_submission() {
     assert!(
         block_on(coordinator.assign(&background(), &mut record, &mut Seen::default())).is_err()
     );
-    assert!(
-        block_on(
-            coordinator
-                .coordinator
-                .clone()
-                .run(background(), record.clone())
-        )
-        .is_err()
-    );
+    // The monitor repeats what it could not save.
+    let monitor = std::thread::spawn({
+        let (coordinator, record) = (coordinator.coordinator.clone(), record.clone());
+        move || block_on(coordinator.run(background(), record))
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!monitor.is_finished());
     mode(&job, 0o700);
+    assert_eq!(monitor.join().unwrap().state, "failed");
+    assert_eq!(coordinator.store.get(record.id()).unwrap().state, "failed");
     let ended = background();
     ended.cancel();
     let error =
         block_on(coordinator.assign(&ended, &mut record, &mut Seen::default())).unwrap_err();
     assert!(error.is(Kind::Canceled));
     // An ended monitor leaves the receipt as it was.
-    block_on(coordinator.coordinator.clone().run(ended, record)).unwrap();
+    block_on(coordinator.coordinator.clone().run(ended, record.clone()));
+    assert_eq!(coordinator.store.get(record.id()).unwrap().state, "failed");
 }
 
 #[test]
@@ -666,15 +667,15 @@ fn collection_is_bounded_and_fair() {
     record.worker = "worker".into();
     record.state = "running".into();
     remote.store.put(&record).unwrap();
-    let pending = remote.copy_logs(&background(), &record).unwrap_err();
+    let pending = block_on(remote.copy_logs(&background(), &record)).unwrap_err();
     assert!(pending.is(Kind::LogsPending));
     let copy = |name| fs::read(remote.store.path(&request.id, name)).unwrap();
     assert_eq!(copy("stderr"), b"stderr gets a turn");
-    remote.copy_logs(&background(), &record).unwrap();
+    block_on(remote.copy_logs(&background(), &record)).unwrap();
     assert!(copy("stdout") == data, "chunked collection changed bytes");
     // A pending collection keeps a canceled job's request open.
     fs::remove_file(remote.store.path(&request.id, "stdout")).unwrap();
-    let canceling = remote.cancel(&background(), &request.id).unwrap();
+    let canceling = block_on(remote.cancel(&background(), &request.id)).unwrap();
     assert_eq!(canceling.state, "canceling");
     wait(|| remote.store.get(&request.id), &["canceled"]);
 
@@ -684,24 +685,24 @@ fn collection_is_bounded_and_fair() {
     local.store.put(&record).unwrap();
     fs::write(local.local.store.path(&request.id, "stdout"), &data).unwrap();
     fs::write(local.local.store.path(&request.id, "stderr"), "local err").unwrap();
-    let pending = local.copy_logs(&background(), &record).unwrap_err();
+    let pending = block_on(local.copy_logs(&background(), &record)).unwrap_err();
     assert!(pending.is(Kind::LogsPending));
-    local.copy_logs(&background(), &record).unwrap();
+    block_on(local.copy_logs(&background(), &record)).unwrap();
     assert!(fs::read(local.store.path(&request.id, "stdout")).unwrap() == data);
     fs::remove_file(local.local.store.path(&request.id, "stdout")).unwrap();
-    local.copy_logs(&background(), &record).unwrap();
+    block_on(local.copy_logs(&background(), &record)).unwrap();
 
     let mut absent = record.clone();
     absent.request.id = new_id();
     absent.worker = "worker".into();
-    assert!(remote.copy_logs(&background(), &absent).is_err());
+    assert!(block_on(remote.copy_logs(&background(), &absent)).is_err());
     absent.worker = "removed".into();
-    let error = remote.status(&background(), &absent).unwrap_err();
+    let error = block_on(remote.status(&background(), &absent)).unwrap_err();
     assert_eq!(
         error.message(),
         "assigned worker \"removed\" is absent from configuration"
     );
-    let error = remote.cancel_worker(&background(), &absent).unwrap_err();
+    let error = block_on(remote.cancel_worker(&background(), &absent)).unwrap_err();
     assert_eq!(error.message(), "assigned worker is not configured");
     record.state = "canceled".into();
     local.store.put(&record).unwrap();
@@ -728,17 +729,17 @@ fn unreadable_worker_output_is_an_error() {
         ..Record::default()
     };
     coordinator.store.put(&record).unwrap();
-    assert!(coordinator.copy_logs(&background(), &record).is_err());
+    assert!(block_on(coordinator.copy_logs(&background(), &record)).is_err());
     record.worker = "local".into();
     coordinator.local.store.put(&record).unwrap();
     let path = coordinator.local.store.path(record.id(), "stdout");
     fs::write(&path, "bytes").unwrap();
     mode(&path, 0);
-    assert!(coordinator.copy_logs(&background(), &record).is_err());
+    assert!(block_on(coordinator.copy_logs(&background(), &record)).is_err());
     let copy = coordinator.store.path(record.id(), "stdout");
     fs::remove_file(&copy).unwrap();
     fs::create_dir(&copy).unwrap();
-    assert!(coordinator.copy_logs(&background(), &record).is_err());
+    assert!(block_on(coordinator.copy_logs(&background(), &record)).is_err());
     record.state = "canceled".into();
     coordinator.local.store.put(&record).unwrap();
 }
@@ -778,7 +779,7 @@ fn listing_probes_concurrently_in_configuration_order() {
             worker_config("slow-b", &slow.socket_text(), &[]),
         ],
     );
-    let api = Endpoint::new(coordinator::handler(&coordinator, &coordinator.context));
+    let api = Endpoint::service(coordinator::handler(&coordinator, &coordinator.context));
     let rpc = Rpc::new(&api.socket).limited(PATIENCE);
     let began = Instant::now();
     let out: Vec<WorkerReceipt> = rpc.get(&background(), "/workers?timeout=500ms").unwrap();
@@ -869,6 +870,419 @@ fn waiting_jobs_share_the_answer_of_a_full_worker() {
     busy.store(0, Ordering::SeqCst);
     wait_for("the free slot", || !ask().0.is_empty());
     assert!(!ask().0.is_empty() && !ask().0.is_empty());
+}
+
+/// A worker's health with one slot.
+fn one_slot(busy: bool) -> Response {
+    Response::json(&Health {
+        protocol: PROTOCOL,
+        slots: 1,
+        busy: i64::from(busy),
+        ..Health::default()
+    })
+}
+
+/// A running job as a worker and its coordinator record it.
+fn running(request: Request) -> Record {
+    Record {
+        request,
+        state: "running".into(),
+        worker: "worker".into(),
+        submitted: true,
+        exit_code: -1,
+        ..Record::default()
+    }
+}
+
+fn empty_log() -> Response {
+    let mut response = Response::empty(200);
+    response.headers.push(("X-Log-Size", "0".into()));
+    response
+}
+
+#[test]
+fn slow_disks_delay_only_their_own_submissions() {
+    let endpoint = Endpoint::new(Arc::new(|_| one_slot(true)));
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator(
+        &dir.path().join("state"),
+        vec![worker_config("worker", &endpoint.socket_text(), &[])],
+    );
+    let api = Endpoint::service(coordinator::handler(&coordinator, &coordinator.context));
+    let source = Source::new();
+    // Reading these receipts waits for a writer.
+    let stuck: Vec<Request> = (0..12).map(|_| source.request(&["true"])).collect();
+    let pipe = |request: &Request| coordinator.store.path(&request.id, "record.json");
+    for request in &stuck {
+        fs::create_dir_all(coordinator.store.path(&request.id, "")).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(pipe(request))
+            .status();
+        assert!(made.unwrap().success());
+    }
+    let rpc = Rpc::new(&api.socket).limited(PATIENCE);
+    let post = |request: &Request, limit| {
+        let rpc = rpc.limited(limit);
+        rpc.call::<_, Record>(&background(), hyper::Method::POST, "/jobs", Some(request))
+    };
+    std::thread::scope(|scope| {
+        let waiting: Vec<_> = stuck
+            .iter()
+            .map(|request| scope.spawn(|| post(request, PATIENCE)))
+            .collect();
+        std::thread::sleep(Duration::from_millis(200));
+        let prompt = Duration::from_secs(5);
+        let other = source.request(&["true"]);
+        let submitted = post(&other, prompt);
+        let canceled = rpc
+            .limited(prompt)
+            .post(&background(), &format!("/jobs/{}/cancel", other.id));
+        let unknown = rpc
+            .limited(prompt)
+            .get::<Record>(&background(), "/nowhere")
+            .unwrap_err();
+        for request in &stuck {
+            drop(fs::OpenOptions::new().write(true).open(pipe(request)));
+        }
+        for waiting in waiting {
+            assert!(waiting.join().unwrap().is_err());
+        }
+        submitted.unwrap();
+        canceled.unwrap();
+        assert_eq!(unknown.api_status(), Some(404));
+    });
+}
+
+#[test]
+fn a_worker_that_accepts_no_connection_does_not_hold_up_the_others() {
+    if cfg!(not(target_os = "linux")) {
+        return;
+    }
+    let dir = short_dir();
+    let socket = dir.path().join("wedged");
+    let wedged = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    // SAFETY: the call only changes the backlog of a socket this test owns.
+    unsafe { libc::listen(std::os::fd::AsRawFd::as_raw_fd(&wedged), 0) };
+    let mut queued = Vec::new();
+    while let Ok(stream) = block_on(tokio::net::UnixStream::connect(&socket)) {
+        queued.push(stream);
+    }
+    let worker = test_worker(1);
+    let healthy = Endpoint::worker(&worker);
+    let coordinator = coordinator(
+        &dir.path().join("state"),
+        vec![
+            worker_config("wedged", socket.to_str().unwrap(), &[]),
+            worker_config("healthy", &healthy.socket_text(), &[]),
+        ],
+    );
+    let source = Source::new();
+    let mut record = Record {
+        request: source.request(&["true"]),
+        ..Record::default()
+    };
+    let (candidates, busy) =
+        block_on(coordinator.candidates(&background(), &record, &mut Seen::default())).unwrap();
+    assert!(!busy);
+    let names: Vec<_> = candidates
+        .iter()
+        .map(|c| &c.transport.config.name)
+        .collect();
+    assert_eq!(names, ["healthy"]);
+    // On its own it is unreachable.
+    record.request.spec.workers = vec!["wedged".into()];
+    let (candidates, busy) =
+        block_on(coordinator.candidates(&background(), &record, &mut Seen::default())).unwrap();
+    assert!(candidates.is_empty() && !busy);
+}
+
+/// A worker that is full until it stops answering, with jobs waiting for it.
+struct Hung {
+    coordinator: TestCoordinator,
+    _endpoint: Endpoint,
+    ids: Vec<String>,
+    _source: Source,
+    _dir: tempfile::TempDir,
+}
+
+impl Hung {
+    fn new(jobs: usize, timeout: &str) -> Self {
+        let hung = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probing = Arc::new(AtomicUsize::new(0));
+        let endpoint = Endpoint::new({
+            let (hung, probing) = (hung.clone(), probing.clone());
+            Arc::new(move |request| {
+                if hung.load(Ordering::SeqCst) {
+                    probing.fetch_add(1, Ordering::SeqCst);
+                    request.context.sleep(PATIENCE);
+                    return hang_up();
+                }
+                one_slot(true)
+            })
+        });
+        let mut config =
+            workers_config(vec![worker_config("worker", &endpoint.socket_text(), &[])]);
+        config.coordinator.worker_timeout = Some(timeout.into());
+        let dir = tempfile::tempdir().unwrap();
+        let coordinator = coordinator_with(
+            &dir.path().join("state"),
+            &config,
+            BINARY,
+            Retention::default(),
+        );
+        let source = Source::new();
+        let ids = (0..jobs)
+            .map(|_| {
+                let request = source.request(&["true"]);
+                block_on(coordinator.submit(&coordinator.context, &request)).unwrap();
+                request.id
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(300));
+        hung.store(true, Ordering::SeqCst);
+        wait_for("a hung probe", || probing.load(Ordering::SeqCst) > 0);
+        Self {
+            coordinator,
+            _endpoint: endpoint,
+            ids,
+            _source: source,
+            _dir: dir,
+        }
+    }
+}
+
+#[test]
+fn jobs_waiting_for_a_worker_that_hangs_give_up_together() {
+    let waiting = Hung::new(20, "500ms");
+    let began = Instant::now();
+    for id in &waiting.ids {
+        wait(|| waiting.coordinator.store.get(id), &["failed"]);
+    }
+    // One after another would take at least ten seconds.
+    assert!(began.elapsed() < Duration::from_secs(5), "{began:?}");
+}
+
+#[test]
+fn jobs_waiting_for_a_hung_worker_cancel_at_once() {
+    let waiting = Hung::new(5, "30s");
+    let began = Instant::now();
+    for id in waiting.ids.iter().rev() {
+        let canceled = block_on(waiting.coordinator.cancel(&background(), id)).unwrap();
+        assert_eq!(canceled.state, "canceled");
+    }
+    assert!(began.elapsed() < Duration::from_secs(5), "{began:?}");
+}
+
+#[test]
+fn a_job_reported_canceled_never_starts() {
+    // Full, then answering slowly, and free after the slow answers.
+    let probes = Arc::new(AtomicUsize::new(0));
+    let free = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let settled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reserved = Arc::new(AtomicUsize::new(0));
+    let endpoint = Endpoint::new({
+        let (probes, free, reserved) = (probes.clone(), free.clone(), reserved.clone());
+        let settled = settled.clone();
+        Arc::new(move |request| {
+            if !request.path.starts_with("/health") {
+                reserved.fetch_add(1, Ordering::SeqCst);
+                return hang_up();
+            }
+            if free.load(Ordering::SeqCst) {
+                return one_slot(false);
+            }
+            if probes.fetch_add(1, Ordering::SeqCst) > 10 {
+                // Long enough for cancellations that do not wait for this answer.
+                let limit = Instant::now() + Duration::from_secs(15);
+                while !settled.load(Ordering::SeqCst) && Instant::now() < limit {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                free.store(true, Ordering::SeqCst);
+            }
+            one_slot(true)
+        })
+    });
+    let mut config = workers_config(vec![worker_config("worker", &endpoint.socket_text(), &[])]);
+    config.coordinator.worker_timeout = Some("30s".into());
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator_with(
+        &dir.path().join("state"),
+        &config,
+        BINARY,
+        Retention::default(),
+    );
+    let source = Source::new();
+    let requests: Vec<_> = (0..4).map(|_| source.request(&["true"])).collect();
+    for request in &requests {
+        block_on(coordinator.submit(&coordinator.context, request)).unwrap();
+    }
+    wait_for("a slow probe", || probes.load(Ordering::SeqCst) > 11);
+    std::thread::scope(|scope| {
+        for request in &requests {
+            // The first client disconnects while the second is still waiting.
+            let leaving = background().timeout(Duration::from_millis(20));
+            let coordinator = &coordinator;
+            scope.spawn(move || block_on(coordinator.cancel(&leaving, &request.id)));
+            scope.spawn(move || {
+                let second = block_on(coordinator.cancel(&background(), &request.id)).unwrap();
+                assert_eq!(second.state, "canceled");
+            });
+        }
+    });
+    settled.store(true, Ordering::SeqCst);
+    wait_for("a free worker", || free.load(Ordering::SeqCst));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(reserved.load(Ordering::SeqCst), 0);
+    for request in &requests {
+        assert_eq!(
+            coordinator.store.get(&request.id).unwrap().state,
+            "canceled"
+        );
+    }
+}
+
+#[test]
+fn cancellations_of_one_job_do_not_overlap() {
+    let (active, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let source = Source::new();
+    let record = running(source.request(&["true"]));
+    let endpoint = Endpoint::new({
+        let (active, peak, record) = (active.clone(), peak.clone(), record.clone());
+        Arc::new(move |request| {
+            if request.path.ends_with("/cancel") {
+                peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(200));
+                active.fetch_sub(1, Ordering::SeqCst);
+                return Response::json(&record);
+            }
+            if request.path.ends_with("/log") {
+                return empty_log();
+            }
+            Response::json(&record)
+        })
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator(
+        &dir.path().join("state"),
+        vec![worker_config("worker", &endpoint.socket_text(), &[])],
+    );
+    coordinator.store.put(&record).unwrap();
+    coordinator.start(&coordinator.context).unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            let (coordinator, id) = (&coordinator, record.id());
+            scope.spawn(move || block_on(coordinator.cancel(&background(), id)).unwrap());
+        }
+    });
+    assert_eq!(peak.load(Ordering::SeqCst), 1);
+    wait(|| coordinator.store.get(record.id()), &["canceled"]);
+}
+
+#[test]
+fn a_failed_cancellation_leaves_a_monitor() {
+    if root_user() {
+        return;
+    }
+    let source = Source::new();
+    let record = running(source.request(&["true"]));
+    let endpoint = Endpoint::new({
+        let record = record.clone();
+        Arc::new(move |request| {
+            if request.path.ends_with("/log") {
+                return empty_log();
+            }
+            Response::json(&record)
+        })
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator(
+        &dir.path().join("state"),
+        vec![worker_config("worker", &endpoint.socket_text(), &[])],
+    );
+    let job = coordinator.store.path(record.id(), "");
+    // Unreadable first, then readable but not writable.
+    for denied in [0o000, 0o500] {
+        coordinator.store.put(&record).unwrap();
+        coordinator.start(&coordinator.context).unwrap();
+        mode(&job, denied);
+        let failed = block_on(coordinator.cancel(&background(), record.id()));
+        mode(&job, 0o700);
+        failed.unwrap_err();
+        wait(|| coordinator.store.get(record.id()), &["canceled"]);
+    }
+}
+
+#[test]
+fn a_submission_whose_receipt_is_already_there_is_monitored() {
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator(&dir.path().join("state"), vec![]);
+    let source = Source::new();
+    let record = Record {
+        request: source.request(&["true"]),
+        state: "queued".into(),
+        ..Record::default()
+    };
+    // As if saving it had failed only after it became visible.
+    coordinator.store.put(&record).unwrap();
+    let known = block_on(coordinator.submit(&coordinator.context, &record.request)).unwrap();
+    assert_eq!(known.state, "queued");
+    wait(|| coordinator.store.get(record.id()), &["failed"]);
+}
+
+#[test]
+fn many_cancellations_wait_without_starving_their_monitors() {
+    const JOBS: usize = 520;
+    relay_jobs::process::raise_file_limit();
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let all = Arc::new(tokio::sync::Notify::new());
+    let source = Source::new();
+    let template = running(source.request(&["true"]));
+    let handler: server::TaskHandler = {
+        let (arrived, all, template) = (arrived.clone(), all.clone(), template.clone());
+        Arc::new(move |request| {
+            let (arrived, all, template) = (arrived.clone(), all.clone(), template.clone());
+            Box::pin(async move {
+                if request.path.ends_with("/log") {
+                    return empty_log();
+                }
+                if request.path.ends_with("/cancel") {
+                    // Answers only once every cancellation is under way.
+                    let notified = all.notified();
+                    if arrived.fetch_add(1, Ordering::SeqCst) + 1 == JOBS {
+                        all.notify_waiters();
+                    } else {
+                        notified.await;
+                    }
+                }
+                Response::json(&template)
+            })
+        })
+    };
+    let endpoint = Endpoint::service(handler.into());
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator(
+        &dir.path().join("state"),
+        vec![worker_config("worker", &endpoint.socket_text(), &[])],
+    );
+    let api = Endpoint::service(coordinator::handler(&coordinator, &coordinator.context));
+    let mut ids = Vec::new();
+    for _ in 0..JOBS {
+        let mut record = template.clone();
+        record.request.id = new_id();
+        ids.push(record.request.id.clone());
+        fs::create_dir_all(coordinator.store.path(record.id(), "")).unwrap();
+        let receipt = serde_json::to_vec(&record).unwrap();
+        fs::write(coordinator.store.path(record.id(), "record.json"), receipt).unwrap();
+    }
+    coordinator.start(&coordinator.context).unwrap();
+    let rpc = Rpc::new(&api.socket).limited(PATIENCE);
+    let canceled = block_on(futures_util::future::join_all(ids.iter().map(async |id| {
+        rpc.notify(&background(), &format!("/jobs/{id}/cancel"))
+            .await
+    })));
+    for result in canceled {
+        result.unwrap();
+    }
 }
 
 #[test]

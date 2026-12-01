@@ -41,9 +41,11 @@ The CLI is the primary deliverable, so `run` and `run-ai` invoke it.
 
 - `src/cli.rs` and `src/cli/`: definitions, argument grammar, settings, output, and commands. Clap definitions describe the interface for help, completion, and skill checks; `args.rs` reads the command line with the stable grammar and errors.
 - `src/job/`: model, store and locks, configuration, HTTP client and server, worker, coordinator, transport, synchronization, retention, and the native backends (`backend_linux.rs`, `backend_macos.rs`).
-- `src/context.rs`: cancellation and deadlines. Blocking job logic runs on the runtime's blocking threads, of which services keep some ready; network and process work runs on one shared Tokio runtime and is always bounded by a `Context`.
-- `src/job/monitor.rs`: one task per unfinished job. Waiting jobs cost no threads, and jobs waiting for a full worker share one probe per polling interval. Errors of kind `Exhausted` (descriptors, processes, memory) delay a job and never end its monitor; a monitor's bookkeeping is a drop guard.
-- `src/process.rs`: start every program with `process::spawn`, which restores the original file limit and default signals and never falls back to a shell. Create pipes and sockets under `process::creating`.
+- `src/context.rs`: cancellation and deadlines. Network and process work runs as tasks of one shared Tokio runtime and is always bounded by a `Context`. Tasks never block: run disk work, locks and process starts through `blocking`, on threads of which services keep some ready.
+- `src/job/monitor.rs`: one task per unfinished job. Waiting jobs cost no threads, and one job per polling interval asks a worker that was full. A failed step is repeated, so no job is left without its monitor; a monitor's bookkeeping is a drop guard.
+- `src/job/coordinator.rs`: the job table's lock is never held across disk or network work. Submission and cancellation of one ID exclude each other with a claim. Errors of kind `Exhausted` mean only that this process could not create a connection; a full backlog is the peer's failure.
+- `src/process.rs`: start every program with `process::spawn`, which restores the original file limit and default signals and never falls back to a shell. Create pipes and sockets through `process::creating`, or `poll_creating` in a task.
+- `src/log.rs`: services write diagnostics on a thread of their own; a backlog nobody reads is dropped.
 - `src/error.rs`: errors with the kind callers act on. Adding context drops the missing and already-exists kinds, which describe only the caller's own resource.
 - `src/json.rs`: receipt, request, reply, and TOML decoding. Receipts, requests, and configuration are strict; replies accept unknown fields.
 

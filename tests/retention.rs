@@ -215,14 +215,14 @@ fn output_is_acknowledged_only_once_it_is_durable() {
     record.created = later(-9 * DAY);
     let submitted = record.created;
     first.store.put(&record).unwrap();
-    assert!(!first.observe(&background(), &mut record).unwrap());
+    assert!(!block_on(first.observe(&background(), &mut record)).unwrap());
     let kept = worker.store.get(record.id()).unwrap();
     assert!(!kept.logs_collected);
     // Rebuild the coordinator from disk while collection is incomplete.
     drop(first);
     let second = open();
     let mut record = second.store.get(record.id()).unwrap();
-    assert!(second.observe(&background(), &mut record).unwrap());
+    assert!(block_on(second.observe(&background(), &mut record)).unwrap());
     let persisted = second.store.get(record.id()).unwrap();
     assert_eq!(persisted.created, submitted);
     assert!(worker.store.get(record.id()).unwrap().logs_collected);
@@ -234,7 +234,7 @@ fn output_is_acknowledged_only_once_it_is_durable() {
     let future = later(8 * DAY);
     second.cleanup(&background(), future).outcome().unwrap();
     assert_exists(&copy, false);
-    let old = second.submit(&second.context, &record.request).unwrap();
+    let old = block_on(second.submit(&second.context, &record.request)).unwrap();
     assert!(old.terminal() && old.logs_expired);
     second.cleanup(&background(), future).outcome().unwrap();
 }
@@ -511,13 +511,13 @@ fn a_refused_acknowledgment_keeps_the_result() {
     record.worker = "worker".into();
     record.submitted = true;
     coordinator.store.put(&record).unwrap();
-    block_on(
+    let last = block_on(
         coordinator
             .coordinator
             .clone()
             .run(background(), record.clone()),
-    )
-    .unwrap();
+    );
+    assert_eq!(last.state, "succeeded");
     let finished = coordinator.store.get(record.id()).unwrap();
     assert_eq!(finished.state, "succeeded");
     assert!(finished.error.is_empty() && !finished.logs_collected);

@@ -214,8 +214,8 @@ fn raw_requests_follow_the_documented_protocol() {
 
 #[test]
 fn sockets_are_private_and_startup_failures_reported() {
-    let handler = replying(200, b"{}");
-    let endpoint = Endpoint::new(handler.clone());
+    let handler = server::Service::from(replying(200, b"{}"));
+    let endpoint = Endpoint::service(handler.clone());
     let mode = fs::metadata(&endpoint.socket).unwrap().mode();
     assert_eq!(mode & 0o777, 0o600);
     let context = background();
@@ -403,7 +403,7 @@ fn tunnels_carry_jobs_and_synchronization() {
     fs::write(source.path().join("it's $excluded"), "local").unwrap();
     let health = block_on(transport.health(&background(), &request)).unwrap();
     assert_eq!(health.protocol, PROTOCOL);
-    transport.connect(&background()).unwrap();
+    block_on(transport.connected(&background())).unwrap();
     let log = || fs::read_to_string(dir.path().join("log")).unwrap();
     assert_eq!(log().lines().count(), 1, "the connection is reused");
     let first = log();
@@ -418,9 +418,9 @@ fn tunnels_carry_jobs_and_synchronization() {
     let master = Path::new(first.split(' ').nth(2).unwrap());
     let directory = fs::metadata(master.parent().unwrap()).unwrap();
     assert_eq!(directory.mode() & 0o777, 0o700);
-    let record: Record = transport
-        .call(&background(), hyper::Method::POST, "/jobs", Some(&request))
-        .unwrap();
+    let context = background();
+    let reserve = transport.fetch(&context, hyper::Method::POST, "/jobs", Some(&request));
+    let record: Record = block_on(reserve).unwrap();
     block_on(transport.sync(&background(), &record)).unwrap();
     let workspace = Path::new(&record.workspace);
     assert_eq!(fs::read(workspace.join("dirty")).unwrap(), b"dirty input");
@@ -437,17 +437,16 @@ fn tunnels_carry_jobs_and_synchronization() {
     assert!(error.message().starts_with("sync failed: "), "{error}");
     drop(guard);
     if native_manager() {
-        transport
-            .post(&background(), &format!("/jobs/{}/start", record.id()))
-            .unwrap();
+        let start = format!("/jobs/{}/start", record.id());
+        block_on(transport.notify(&background(), &start)).unwrap();
         wait(
             || {
                 let target = format!("/jobs/{}", record.id());
-                transport.call(&background(), hyper::Method::GET, &target, None::<&()>)
+                block_on(transport.fetch(&background(), hyper::Method::GET, &target, None::<&()>))
             },
             &["succeeded"],
         );
-        let rpc = transport.connect(&background()).unwrap();
+        let rpc = block_on(transport.connected(&background())).unwrap();
         let mut out = Vec::new();
         let (_, result) = rpc.log(&background(), record.id(), "stdout", 0, &mut out);
         result.unwrap();
@@ -504,9 +503,8 @@ fn unusable_tunnels_are_classified() {
     let search = ssh_stand_in(dir.path());
     let refuse = dir.path().join("refuse");
     let connect = |timeout| {
-        ssh_transport("/missing", search.clone(), timeout)
-            .connect(&background())
-            .unwrap_err()
+        let transport = ssh_transport("/missing", search.clone(), timeout);
+        block_on(transport.connected(&background())).unwrap_err()
     };
     fs::write(&refuse, "Permission denied (publickey).\n").unwrap();
     let error = connect(PATIENCE);
@@ -537,7 +535,7 @@ fn unusable_tunnels_are_classified() {
     // Another caller's attempt holds the connection lock.
     let transport = ssh_transport("/missing", search, Duration::from_secs(2));
     std::thread::scope(|scope| {
-        scope.spawn(|| transport.connect(&background()).unwrap_err());
+        scope.spawn(|| block_on(transport.connected(&background())).unwrap_err());
         wait_for("the attempt", || {
             fs::read_to_string(dir.path().join("log")).is_ok_and(|log| log.lines().count() == 4)
         });
@@ -546,9 +544,8 @@ fn unusable_tunnels_are_classified() {
         assert!(error.is(Kind::DeadlineExceeded));
     });
     let empty = tempfile::tempdir().unwrap();
-    let error = ssh_transport("/missing", empty.path().into(), PATIENCE)
-        .connect(&background())
-        .unwrap_err();
+    let transport = ssh_transport("/missing", empty.path().into(), PATIENCE);
+    let error = block_on(transport.connected(&background())).unwrap_err();
     assert_eq!(
         (error.api_status(), error.message()),
         (
@@ -604,6 +601,29 @@ fn oversized_requests_are_refused_readably() {
 }
 
 #[test]
+fn a_failed_synchronization_is_not_repeated() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    let script = format!(
+        "echo run >> '{}'; echo 'rsync: fork: Resource temporarily unavailable (11)' >&2; exit 14",
+        runs.display()
+    );
+    let error = block_on(relay_jobs::job::transport::run_sync(
+        &background(),
+        "sh".as_ref(),
+        &relay_jobs::process::arguments(["-c", &script]),
+        &relay_jobs::paths::search_path(),
+        None,
+    ))
+    .unwrap_err();
+    assert_eq!(
+        error.message(),
+        "sync failed: exit status 14: rsync: fork: Resource temporarily unavailable (11)"
+    );
+    assert_eq!(fs::read_to_string(&runs).unwrap(), "run\n");
+}
+
+#[test]
 fn locks_survive_their_owner_in_a_child() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lock");
@@ -612,13 +632,13 @@ fn locks_survive_their_owner_in_a_child() {
         relay_jobs::process::command("sleep".as_ref(), &relay_jobs::paths::search_path()).unwrap();
     command.arg("300");
     relay_jobs::job::transport::share_lock(&mut command, &lock).unwrap();
-    let mut child =
-        block_on(async { relay_jobs::process::spawn(&mut command, "sleep".as_ref()).unwrap() });
+    let mut child = relay_jobs::process::spawn(&mut command, "sleep".as_ref()).unwrap();
     drop(command);
     drop(lock);
     let busy = Lock::try_acquire(&path).unwrap_err();
     assert!(busy.is(Kind::LockBusy));
-    block_on(async { child.kill().await.unwrap() });
+    child.kill().unwrap();
+    block_on(child.wait()).unwrap();
     wait_for("the child's copy to close", || {
         Lock::try_acquire(&path).is_ok()
     });

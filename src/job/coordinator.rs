@@ -1,19 +1,22 @@
 //! Submission, scheduling, cancellation and the coordinator's API.
+//!
+//! The job table's lock is never held across disk or network work. Submission
+//! and cancellation of one ID exclude each other with a lock of that ID.
 
 use super::{
     config::{Config, Retention, WorkerConfig},
     model::{
-        CANCEL_TIMEOUT, CANCELED, CANCELED_EXIT, CANCELING, CONNECT_TIMEOUT, Health, OVERLOADED,
-        PREPARED, Paths, QUEUED, Record, Request, STARTING, SYNCING, Spec, WorkerReceipt,
+        CANCEL_TIMEOUT, CANCELED, CANCELED_EXIT, CANCELING, CONNECT_TIMEOUT, Health, PREPARED,
+        Paths, QUEUED, Record, Request, STARTING, SYNCING, Spec, WorkerReceipt, valid_id,
     },
-    server::{self, Handler, Response},
+    server::{self, Response, Service, TaskHandler},
     store::Store,
     sync::{LEASE_REFRESH, sync_workspace},
-    transport::{Full, Transport},
+    transport::Transport,
     worker::Worker,
 };
 use crate::{
-    context::{Context, block_on, blocking, runtime},
+    context::{Context, blocking, runtime},
     duration::Span,
     error::{Error, Kind, Result},
     log,
@@ -27,8 +30,8 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
-    time::Duration,
 };
+use tokio::sync::{Mutex as TaskMutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
 pub struct Coordinator {
@@ -38,8 +41,6 @@ pub struct Coordinator {
     pub retention: Retention,
     state: Mutex<State>,
     idle: Condvar,
-    /// Ends retries that outlive the request that needed them.
-    stopping: CancellationToken,
 }
 
 /// Workers that already accepted a waiting job's required tools. Only their
@@ -50,6 +51,8 @@ pub struct Seen(HashSet<String>);
 #[derive(Default)]
 struct State {
     jobs: HashMap<String, Task>,
+    /// Held per ID while a submission or cancellation changes its job.
+    claims: HashMap<String, Arc<TaskMutex<()>>>,
     /// Monitors that have not ended.
     running: usize,
     closed: bool,
@@ -59,10 +62,9 @@ struct State {
 struct Task {
     context: Context,
     done: CancellationToken,
+    /// What the monitor knew when it ended, or was given.
+    last: Arc<Mutex<Record>>,
 }
-
-/// How often a stopped monitor is tried again while its receipt is unreadable.
-const RESUME_DELAY: Duration = Duration::from_millis(500);
 
 /// A monitor's entry, removed however its task ends.
 struct Monitor {
@@ -75,7 +77,7 @@ impl Drop for Monitor {
     fn drop(&mut self) {
         if std::thread::panicking() {
             log::error(
-                "job monitor stopped",
+                "job monitor",
                 &[("id", &self.id), ("error", "unexpected failure")],
             );
         }
@@ -84,6 +86,28 @@ impl Drop for Monitor {
         state.running -= 1;
         self.done.cancel();
         self.coordinator.idle.notify_all();
+    }
+}
+
+/// Excludes other submissions and cancellations of one ID.
+struct Claim<'a> {
+    coordinator: &'a Coordinator,
+    id: &'a str,
+    held: Option<OwnedMutexGuard<()>>,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        drop(self.held.take());
+        let mut state = self.coordinator.state();
+        // Nobody else waits for or holds it.
+        if state
+            .claims
+            .get(self.id)
+            .is_some_and(|claim| Arc::strong_count(claim) == 1)
+        {
+            state.claims.remove(self.id);
+        }
     }
 }
 
@@ -123,10 +147,10 @@ impl Coordinator {
             retention,
             state: Mutex::default(),
             idle: Condvar::new(),
-            stopping: CancellationToken::new(),
         }
     }
 
+    /// The job table. Holders only change it and never wait for anything.
     fn state(&self) -> MutexGuard<'_, State> {
         // Every change to the state is complete before its lock is released.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -134,10 +158,9 @@ impl Coordinator {
 
     /// Resumes every unfinished job under its existing ID.
     pub fn start(self: &Arc<Self>, context: &Context) -> Result<()> {
-        let mut state = self.state();
         for record in self.store.list()? {
             if !record.terminal() {
-                self.launch(&mut state, context, record);
+                self.launch(context, record);
             }
         }
         Ok(())
@@ -147,7 +170,6 @@ impl Coordinator {
     pub fn close(&self) {
         let mut state = self.state();
         state.closed = true;
-        self.stopping.cancel();
         for task in state.jobs.values() {
             task.context.cancel();
         }
@@ -163,17 +185,22 @@ impl Coordinator {
         }
     }
 
-    fn launch(self: &Arc<Self>, state: &mut State, context: &Context, record: Record) {
-        if state.closed {
-            return;
-        }
+    /// Monitors a job unless the coordinator is stopping, when its receipt waits
+    /// for the next start.
+    fn launch(self: &Arc<Self>, context: &Context, record: Record) {
         let task = Task {
             context: context.child(),
             done: CancellationToken::new(),
+            last: Arc::new(Mutex::new(record.clone())),
         };
         let id = record.id().to_owned();
+        let mut state = self.state();
+        if state.closed {
+            return;
+        }
         state.jobs.insert(id.clone(), task.clone());
         state.running += 1;
+        drop(state);
         let monitor = Monitor {
             coordinator: self.clone(),
             id,
@@ -181,73 +208,44 @@ impl Coordinator {
         };
         runtime().spawn(async move {
             let run = monitor.coordinator.clone().run(task.context, record);
-            if let Err(error) = run.await {
-                log::error(
-                    "job monitor stopped",
-                    &[("id", &monitor.id), ("error", error.message())],
-                );
-            }
+            let last = run.await;
+            *task.last.lock().unwrap_or_else(PoisonError::into_inner) = last;
+            drop(monitor);
         });
     }
 
-    /// Resumes a job whose monitor was stopped for a request that then failed.
-    fn resume(self: &Arc<Self>, id: &str) {
-        let (coordinator, id) = (self.clone(), id.to_owned());
-        runtime().spawn(async move {
-            loop {
-                let (store, copy) = (coordinator.store.clone(), id.clone());
-                match blocking(move || store.get(&copy)).await {
-                    Ok(record) if record.terminal() => return,
-                    Ok(record) => {
-                        let mut state = coordinator.state();
-                        if !state.jobs.contains_key(&id) {
-                            coordinator.launch(&mut state, &Context::background(), record);
-                        }
-                        return;
-                    }
-                    Err(error) if error.is(Kind::Exhausted) => {}
-                    Err(error) => {
-                        log::error(
-                            "job monitor stopped",
-                            &[("id", &id), ("error", error.message())],
-                        );
-                        return;
-                    }
-                }
-                tokio::select! {
-                    () = coordinator.stopping.cancelled() => return,
-                    () = tokio::time::sleep(RESUME_DELAY) => {}
-                }
-            }
-        });
+    async fn claim<'a>(&'a self, id: &'a str) -> Claim<'a> {
+        let claim = self
+            .state()
+            .claims
+            .entry(id.to_owned())
+            .or_default()
+            .clone();
+        // Dropping this value, also while it waits, forgets an unused claim.
+        let mut waiting = Claim {
+            coordinator: self,
+            id,
+            held: None,
+        };
+        waiting.held = Some(claim.lock_owned().await);
+        waiting
     }
 
-    pub fn submit(self: &Arc<Self>, context: &Context, request: &Request) -> Result<Record> {
-        let mut state = self.state();
-        if state.closed {
+    pub async fn submit(self: &Arc<Self>, context: &Context, request: &Request) -> Result<Record> {
+        if self.state().closed {
             return Err(Error::new("coordinator is stopping"));
         }
         request
             .validate()
             .map_err(|error| Error::api(400, error.message()))?;
-        if !fs::metadata(&request.source).is_ok_and(|info| info.is_dir()) {
-            return Err(Error::api(400, "source must be an accessible directory"));
+        let _claim = self.claim(&request.id).await;
+        let (store, request) = (self.store.clone(), request.clone());
+        // Looked up first: a monitor that ends meanwhile has saved the job's end.
+        let monitored = self.state().jobs.contains_key(&request.id);
+        let record = blocking(move || accept(&store, request)).await?;
+        if !monitored && !record.terminal() {
+            self.launch(context, record.clone());
         }
-        match self.store.get(&request.id) {
-            Ok(existing) if existing.request == *request => return Ok(existing),
-            Ok(_) => return Err(Error::api(409, "ID already used for another request")),
-            Err(error) if !error.is(Kind::NotFound) => return Err(error),
-            Err(_) => {}
-        }
-        let record = Record {
-            request: request.clone(),
-            state: QUEUED.into(),
-            exit_code: -1,
-            created: Timestamp::utc(),
-            ..Record::default()
-        };
-        self.store.put(&record)?;
-        self.launch(&mut state, context, record.clone());
         Ok(record)
     }
 
@@ -269,18 +267,15 @@ impl Coordinator {
         }
         let known: &Seen = seen;
         let probes: Vec<Result<Option<Health>>> = join_all(eligible.iter().map(async |worker| {
-            let _asking = if known.0.contains(&worker.config.name) {
-                match worker.may_ask() {
-                    Ok(asking) => asking,
-                    Err(Full) => return Ok(None),
-                }
-            } else {
-                None
-            };
-            let _turn = worker.probe_turn().await;
-            let health = worker.health(context, &record.request).await?;
-            worker.note_occupancy(health.busy >= health.slots);
-            Ok(Some(health))
+            if known.0.contains(&worker.config.name) && !worker.may_ask() {
+                return Ok(None);
+            }
+            let health = worker.health(context, &record.request).await;
+            let full = health
+                .as_ref()
+                .is_ok_and(|health| health.busy >= health.slots);
+            worker.note_occupancy(full);
+            health.map(Some)
         }))
         .await;
         let mut available = Vec::new();
@@ -289,9 +284,9 @@ impl Coordinator {
         for (transport, probe) in eligible.into_iter().zip(probes) {
             let name = &transport.config.name;
             match probe {
+                // It was full a moment ago, or nothing could be asked.
                 Ok(None) => busy = true,
-                Err(error) if error.api_status() == Some(OVERLOADED) => busy = true,
-                Err(error) if error.is(Kind::Exhausted) => return Err(error),
+                Err(error) if error.is(Kind::Exhausted) => busy = true,
                 Err(error) if error.api_status().is_some() => {
                     misconfigured.push(error.message().to_owned());
                 }
@@ -345,16 +340,18 @@ impl Coordinator {
                 .await;
             let prepared = match reserved {
                 Ok(prepared) => prepared,
-                Err(error) if error.is(Kind::Exhausted) => return Err(error),
                 Err(error) => match error.api_status() {
-                    Some(409 | OVERLOADED) => {
+                    Some(409) => {
                         busy = true;
                         continue;
                     }
                     Some(_) => return Err(error.context("reserve worker")),
                     // A reservation cannot execute; another reachable worker may
                     // accept it safely.
-                    None => continue,
+                    None => {
+                        busy |= error.is(Kind::Exhausted);
+                        continue;
+                    }
                 },
             };
             if prepared.state != PREPARED {
@@ -366,8 +363,8 @@ impl Coordinator {
             record.worker.clone_from(&transport.config.name);
             record.state = SYNCING.into();
             record.workspace.clone_from(&prepared.workspace);
-            self.persist(context, record).await?;
-            if let Err(error) = self.synchronize(context, transport, &prepared).await {
+            self.save(record).await?;
+            if let Err(error) = sync_workspace(context, transport, &prepared, LEASE_REFRESH).await {
                 // No execution has been requested. Release the reservation before
                 // considering another host. Synchronization failures may be
                 // permissions or invalid exclusions, so they never run locally.
@@ -375,7 +372,7 @@ impl Coordinator {
             }
             record.state = STARTING.into();
             record.submitted = true;
-            self.persist(context, record).await?;
+            self.save(record).await?;
             // A start request is never retried on another worker, even when its
             // reply is lost.
             let started = transport
@@ -384,7 +381,13 @@ impl Coordinator {
             if let Err(error) = started {
                 record.error =
                     format!("start reply unavailable; recovering the same job ID: {error}");
-                self.persist(context, record).await?;
+                // The job has started as far as anyone knows; only the note is lost.
+                if let Err(error) = self.save(record).await {
+                    log::error(
+                        "job monitor",
+                        &[("id", record.id()), ("error", error.message())],
+                    );
+                }
             }
             return Ok(());
         }
@@ -399,28 +402,6 @@ impl Coordinator {
         ))
     }
 
-    /// Synchronizes a reserved workspace, trying again while only resources are
-    /// missing: the reservation belongs to this job until then.
-    async fn synchronize(
-        &self,
-        context: &Context,
-        transport: &Transport,
-        prepared: &Record,
-    ) -> Result<()> {
-        loop {
-            match sync_workspace(context, transport, prepared, LEASE_REFRESH).await {
-                Err(error) if error.is(Kind::Exhausted) => {
-                    log::warn(
-                        "waiting for system resources",
-                        &[("id", prepared.id()), ("error", error.message())],
-                    );
-                    context.run(tokio::time::sleep(RESUME_DELAY)).await?;
-                }
-                result => return result,
-            }
-        }
-    }
-
     async fn assign_local(self: &Arc<Self>, context: &Context, record: &mut Record) -> Result<()> {
         let (local, request) = (self.local.clone(), record.request.clone());
         let prepared = match blocking(move || local.prepare(&request)).await {
@@ -432,13 +413,17 @@ impl Coordinator {
         record.workspace = prepared.workspace;
         record.state = STARTING.into();
         record.submitted = true;
-        self.persist(context, record).await?;
+        self.save(record).await?;
         let (local, id) = (self.local.clone(), record.id().to_owned());
         let start_context = context.clone();
-        let started = blocking(move || local.start(&start_context, &id)).await;
-        if let Err(error) = started {
+        if let Err(error) = blocking(move || local.start(&start_context, &id)).await {
             record.error = error.message().to_owned();
-            self.persist(context, record).await?;
+            if let Err(error) = self.save(record).await {
+                log::error(
+                    "job monitor",
+                    &[("id", record.id()), ("error", error.message())],
+                );
+            }
         }
         Ok(())
     }
@@ -459,78 +444,92 @@ impl Coordinator {
             .find(|worker| worker.config.name == name)
     }
 
-    pub fn status(&self, context: &Context, record: &Record) -> Result<Record> {
+    pub async fn status(&self, context: &Context, record: &Record) -> Result<Record> {
+        let id = record.id().to_owned();
         if record.worker == "local" {
-            return self.local.status(context, record.id());
+            let (local, context) = (self.local.clone(), context.clone());
+            return blocking(move || local.status(&context, &id)).await;
         }
-        let target = format!("/jobs/{}", record.id());
         self.worker(record)?
-            .call(context, Method::GET, &target, None::<&()>)
+            .fetch(context, Method::GET, &format!("/jobs/{id}"), None::<&()>)
+            .await
     }
 
-    pub fn cancel(self: &Arc<Self>, context: &Context, id: &str) -> Result<Record> {
-        let running = self.state().jobs.get(id).cloned();
-        if let Some(task) = running {
-            task.context.cancel();
-            if let Err(error) = block_on(context.run(task.done.cancelled())) {
-                self.resume_after(&task, id);
-                return Err(error);
-            }
+    /// Cancels a job. Once its monitor was stopped the job is being canceled,
+    /// whether or not the caller is still there: what this request cannot finish
+    /// a new monitor does.
+    pub async fn cancel(self: &Arc<Self>, context: &Context, id: &str) -> Result<Record> {
+        if !valid_id(id) {
+            return Err(Error::new("invalid job ID"));
         }
-        let marked = self.store.get(id).and_then(|mut record| {
-            if !record.terminal() {
-                record.state = CANCELING.into();
-                self.store.put(&record)?;
-            }
-            Ok(record)
-        });
-        let mut record = match marked {
+        let _claim = context.run(self.claim(id)).await?;
+        let running = self.state().jobs.get(id).cloned();
+        if let Some(task) = &running {
+            task.context.cancel();
+            task.done.cancelled().await;
+        }
+        let (store, read) = (self.store.clone(), id.to_owned());
+        let mut record = match blocking(move || store.get(&read)).await {
             Ok(record) if record.terminal() => return Ok(record),
             Ok(record) => record,
             Err(error) => {
-                // The job goes on as if it had not been asked to stop.
-                if !error.is(Kind::NotFound) {
-                    self.resume(id);
+                if let Some(task) = running {
+                    let last = task.last.lock().unwrap_or_else(PoisonError::into_inner);
+                    self.launch_canceling(last.clone());
                 }
                 return Err(error);
             }
         };
-        if let Err(error) = self.cancel_worker(context, &record) {
-            // Keep trying after this request ends.
-            self.launch(&mut self.state(), &Context::background(), record.clone());
+        record.state = CANCELING.into();
+        if let Err(error) = self.save(&record).await {
+            self.launch_canceling(record);
+            return Err(error);
+        }
+        if let Err(error) = self.cancel_worker(context, &record).await {
+            self.launch_canceling(record.clone());
             if error.is(Kind::LogsPending) {
                 return Ok(record);
             }
             return Err(error);
         }
+        let canceling = record.clone();
         record.finish(CANCELED, CANCELED_EXIT);
         record.error.clear();
-        self.store.put(&record)?;
+        if let Err(error) = self.save(&record).await {
+            self.launch_canceling(canceling);
+            return Err(error);
+        }
         Ok(record)
     }
 
-    /// Resumes a job once its stopped monitor has ended.
-    fn resume_after(self: &Arc<Self>, task: &Task, id: &str) {
-        let (coordinator, done, id) = (self.clone(), task.done.clone(), id.to_owned());
-        runtime().spawn(async move {
-            done.cancelled().await;
-            coordinator.resume(&id);
-        });
+    /// Keeps trying to cancel after the request that asked for it.
+    fn launch_canceling(self: &Arc<Self>, mut record: Record) {
+        if !record.terminal() {
+            record.state = CANCELING.into();
+            self.launch(&Context::background(), record);
+        }
     }
 
     /// Cancels on the assigned worker and collects the output it left.
-    pub fn cancel_worker(&self, context: &Context, record: &Record) -> Result<()> {
+    pub async fn cancel_worker(self: &Arc<Self>, context: &Context, record: &Record) -> Result<()> {
         if record.worker.is_empty() {
             return Ok(());
         }
-        let id = record.id();
+        let id = record.id().to_owned();
         let canceled = if record.worker == "local" {
-            self.local.cancel(context, id).map(drop)
+            let (local, context) = (self.local.clone(), context.clone());
+            blocking(move || local.cancel(&context, &id))
+                .await
+                .map(drop)
         } else if let Some(worker) = self.find_worker(&record.worker) {
-            worker.connect(context).and_then(|rpc| {
-                rpc.limited(CANCEL_TIMEOUT)
-                    .post(context, &format!("/jobs/{id}/cancel"))
-            })
+            match worker.connected(context).await {
+                Ok(rpc) => {
+                    rpc.limited(CANCEL_TIMEOUT)
+                        .notify(context, &format!("/jobs/{id}/cancel"))
+                        .await
+                }
+                Err(error) => Err(error),
+            }
         } else {
             Err(Error::new("assigned worker is not configured"))
         };
@@ -538,7 +537,7 @@ impl Coordinator {
             // The reservation never reached the worker.
             Err(error) if error.api_status() == Some(404) && !record.submitted => Ok(()),
             Err(error) => Err(error),
-            Ok(()) => self.copy_logs(context, record),
+            Ok(()) => self.copy_logs(context, record).await,
         }
     }
 
@@ -550,8 +549,12 @@ impl Coordinator {
     }
 
     /// Probes every configured worker at once, in configuration order.
-    pub fn list_workers(&self, context: &Context, budget: Option<Span>) -> Vec<WorkerReceipt> {
-        block_on(join_all(self.workers.iter().map(async |worker| {
+    pub async fn list_workers(
+        &self,
+        context: &Context,
+        budget: Option<Span>,
+    ) -> Vec<WorkerReceipt> {
+        join_all(self.workers.iter().map(async |worker| {
             let budget = budget.map_or(worker.timeout, Span::to_std);
             let probed = worker
                 .health_within(context, &Request::default(), budget)
@@ -565,8 +568,31 @@ impl Coordinator {
                 health,
                 error,
             }
-        })))
+        }))
+        .await
     }
+}
+
+/// Records a submission, or finds the one that already has its ID.
+fn accept(store: &Store, request: Request) -> Result<Record> {
+    if !fs::metadata(&request.source).is_ok_and(|info| info.is_dir()) {
+        return Err(Error::api(400, "source must be an accessible directory"));
+    }
+    match store.get(&request.id) {
+        Ok(existing) if existing.request == request => return Ok(existing),
+        Ok(_) => return Err(Error::api(409, "ID already used for another request")),
+        Err(error) if !error.is(Kind::NotFound) => return Err(error),
+        Err(_) => {}
+    }
+    let record = Record {
+        request,
+        state: QUEUED.into(),
+        exit_code: -1,
+        created: Timestamp::utc(),
+        ..Record::default()
+    };
+    store.put(&record)?;
+    Ok(record)
 }
 
 async fn release(transport: &Transport, id: &str, error: Error) -> Error {
@@ -589,31 +615,41 @@ pub fn eligible(worker: &WorkerConfig, spec: &Spec) -> bool {
 }
 
 /// The coordinator's API. Jobs it accepts run until `context` ends.
-pub fn handler(coordinator: &Arc<Coordinator>, context: &Context) -> Handler {
+pub fn handler(coordinator: &Arc<Coordinator>, context: &Context) -> Service {
     let (coordinator, context) = (coordinator.clone(), context.clone());
-    Arc::new(move |request: &server::Request| route(&coordinator, &context, request))
+    let handler: TaskHandler =
+        Arc::new(move |request| Box::pin(route(coordinator.clone(), context.clone(), request)));
+    handler.into()
 }
 
-fn route(coordinator: &Arc<Coordinator>, context: &Context, request: &server::Request) -> Response {
+async fn route(
+    coordinator: Arc<Coordinator>,
+    context: Context,
+    request: server::Request,
+) -> Response {
     let segments = request.segments();
     let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
     let post = request.method == Method::POST;
     match segments[..] {
-        ["jobs"] if request.is_read() => Response::result(coordinator.list()),
+        ["jobs"] if request.is_read() => {
+            Response::result(blocking(move || coordinator.list()).await)
+        }
         ["jobs"] if post => match request.decode::<Request>() {
-            Ok(input) => Response::result(coordinator.submit(context, &input)),
+            Ok(input) => Response::result(coordinator.submit(&context, &input).await),
             Err(response) => response,
         },
         ["jobs", id] if request.is_read() && !id.is_empty() => {
-            Response::result(coordinator.store.get(id))
+            let id = id.to_owned();
+            Response::result(blocking(move || coordinator.store.get(&id)).await)
         }
         ["jobs", id, "cancel"] if post && !id.is_empty() => {
-            Response::result(coordinator.cancel(&request.context, id))
+            Response::result(coordinator.cancel(&request.context, id).await)
         }
         ["jobs", id, "log"] if request.is_read() && !id.is_empty() => {
-            coordinator.store.serve_log(id, request)
+            let id = id.to_owned();
+            blocking(move || coordinator.store.serve_log(&id, &request)).await
         }
-        ["workers"] if request.is_read() => workers(coordinator, request),
+        ["workers"] if request.is_read() => workers(&coordinator, &request).await,
         ["jobs"] => Response::method_not_allowed("GET, HEAD, POST"),
         ["workers"] => Response::method_not_allowed("GET, HEAD"),
         ["jobs", id] | ["jobs", id, "log"] if !id.is_empty() => {
@@ -624,7 +660,7 @@ fn route(coordinator: &Arc<Coordinator>, context: &Context, request: &server::Re
     }
 }
 
-fn workers(coordinator: &Coordinator, request: &server::Request) -> Response {
+async fn workers(coordinator: &Coordinator, request: &server::Request) -> Response {
     let budget = match request.parameter("timeout") {
         "" => None,
         text => match Span::parse(text) {
@@ -632,7 +668,7 @@ fn workers(coordinator: &Coordinator, request: &server::Request) -> Response {
             _ => return Response::failure(400, "timeout must be a positive duration"),
         },
     };
-    Response::json(&coordinator.list_workers(&request.context, budget))
+    Response::json(&coordinator.list_workers(&request.context, budget).await)
 }
 
 /// Serves a coordinator's API and its maintenance until the context ends.
@@ -652,25 +688,31 @@ pub fn serve(context: &Context, socket: &Path, coordinator: &Arc<Coordinator>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::block_on;
 
-    #[test]
-    fn a_failed_monitor_is_removed_and_does_not_block_stopping() {
-        let dir = tempfile::tempdir().unwrap();
+    fn coordinator(dir: &Path) -> Arc<Coordinator> {
         let paths = Paths {
-            state: dir.path().to_owned(),
+            state: dir.to_owned(),
             ..Paths::default()
         };
-        let coordinator = Arc::new(Coordinator::new(
+        Arc::new(Coordinator::new(
             &paths,
             &Config::default(),
             PathBuf::new(),
             Retention::default(),
             OsString::new(),
-        ));
+        ))
+    }
+
+    #[test]
+    fn a_failed_monitor_is_removed_and_does_not_block_stopping() {
+        let dir = tempfile::tempdir().unwrap();
+        let coordinator = coordinator(dir.path());
         let done = CancellationToken::new();
         let task = Task {
             context: Context::background(),
             done: done.clone(),
+            last: Arc::default(),
         };
         coordinator.state().jobs.insert("id".into(), task);
         coordinator.state().running += 1;
@@ -686,5 +728,22 @@ mod tests {
         assert!(block_on(failed).is_err());
         assert!(done.is_cancelled() && coordinator.state().jobs.is_empty());
         coordinator.close();
+    }
+
+    #[test]
+    fn claims_exclude_each_other_and_leave_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let coordinator = coordinator(dir.path());
+        block_on(async {
+            let first = coordinator.claim("a").await;
+            let short = Context::background().timeout(std::time::Duration::from_millis(20));
+            // Giving up does not disturb the holder.
+            assert!(short.run(coordinator.claim("a")).await.is_err());
+            assert_eq!(coordinator.state().claims.len(), 1);
+            drop(coordinator.claim("b").await);
+            drop(first);
+            drop(coordinator.claim("a").await);
+        });
+        assert!(coordinator.state().claims.is_empty());
     }
 }

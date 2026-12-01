@@ -4,7 +4,7 @@ use super::{
     coordinator::Coordinator,
     logs::expired,
     model::{new_id, valid_id, workspace_key},
-    server::{Handler, serve},
+    server::{Service, serve},
     worker::Worker,
 };
 use crate::{
@@ -72,13 +72,13 @@ pub fn serve_maintained(
     context: &Context,
     socket: &Path,
     interval: Span,
-    handler: &Handler,
+    service: &Service,
     start: impl FnOnce() -> Result<()>,
     cleanup: Cleaner,
 ) -> Result<()> {
     let context = context.child();
     let mut maintenance = None;
-    let result = serve(&context, socket, handler, || {
+    let result = serve(&context, socket, service, || {
         start()?;
         maintenance = Some(runtime().spawn(maintain(context.clone(), interval, cleanup)));
         Ok(())
@@ -118,7 +118,7 @@ async fn maintain(context: Context, interval: Span, cleanup: Cleaner) {
 }
 
 impl Coordinator {
-    pub fn cleanup(&self, context: &Context, now: Timestamp) -> Cleanup {
+    pub fn cleanup(self: &Arc<Self>, context: &Context, now: Timestamp) -> Cleanup {
         let mut result = Cleanup::default();
         let records = match self.store.list() {
             Ok(records) => records,
@@ -132,7 +132,7 @@ impl Coordinator {
                 continue;
             }
             let id = record.id();
-            if let Err(error) = self.acknowledge_logs(context, &record) {
+            if let Err(error) = block_on(self.acknowledge_logs(context, &record)) {
                 result.fail(error.context(format!("acknowledge {id}")));
             }
             match self.store.expire_logs(id, now, self.retention.logs, false) {

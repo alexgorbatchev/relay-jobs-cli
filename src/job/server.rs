@@ -1,10 +1,10 @@
 //! The HTTP server for private Unix sockets.
 //!
-//! Handlers are blocking functions. Each runs on its own thread with a context
-//! that ends when the client disconnects, so an abandoned request stops waiting
-//! but still records its outcome.
+//! Handlers are tasks or blocking functions. Each gets a context that ends when
+//! the client disconnects, so an abandoned request stops waiting but still
+//! records its outcome.
 
-use super::{model::OVERLOADED, store::Lock};
+use super::store::Lock;
 use crate::{
     context::{Context, block_on, runtime},
     error::{Error, Kind, Result, exhausted},
@@ -18,9 +18,11 @@ use hyper_util::{rt::TokioIo, server::graceful::GracefulShutdown};
 use serde::Serialize;
 use std::{
     fs::{self, Permissions},
+    future::Future,
     io,
     os::unix::{fs::PermissionsExt, net::UnixListener},
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
     time::Duration,
 };
@@ -138,7 +140,6 @@ impl Response {
         let status = match error.kind() {
             Kind::Api(status) => status,
             Kind::NotFound => 404,
-            Kind::Exhausted => OVERLOADED,
             _ => 500,
         };
         Self::failure(status, error.message())
@@ -155,14 +156,38 @@ impl Response {
     }
 }
 
+/// A handler that runs on a blocking thread.
 pub type Handler = Arc<dyn Fn(&Request) -> Response + Send + Sync>;
+
+type Reply = Pin<Box<dyn Future<Output = Response> + Send>>;
+
+/// A handler that runs as a task and never blocks.
+pub type TaskHandler = Arc<dyn Fn(Request) -> Reply + Send + Sync>;
+
+#[derive(Clone)]
+pub enum Service {
+    Blocking(Handler),
+    Task(TaskHandler),
+}
+
+impl From<Handler> for Service {
+    fn from(handler: Handler) -> Self {
+        Self::Blocking(handler)
+    }
+}
+
+impl From<TaskHandler> for Service {
+    fn from(handler: TaskHandler) -> Self {
+        Self::Task(handler)
+    }
+}
 
 /// Serves until the context ends, then lets open requests finish for a bounded
 /// time. `start` runs once the socket exists and before any request is served.
 pub fn serve(
     context: &Context,
     socket: &Path,
-    handler: &Handler,
+    service: &Service,
     start: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let mut lock_path = socket.as_os_str().to_owned();
@@ -178,7 +203,7 @@ pub fn serve(
     }
     let (listener, _bound) = bind(socket)?;
     start()?;
-    block_on(accept(context, socket, listener, handler))
+    block_on(accept(context, socket, listener, service))
 }
 
 /// Removes the socket when the service stops.
@@ -192,10 +217,7 @@ impl Drop for Bound {
 }
 
 fn bind(socket: &Path) -> Result<(UnixListener, Bound)> {
-    let bound = {
-        let _creating = process::creating();
-        UnixListener::bind(socket)
-    };
+    let bound = process::creating(|| UnixListener::bind(socket));
     let listener = bound.map_err(|error| {
         let why = match (error.raw_os_error(), error.kind()) {
             (None, io::ErrorKind::InvalidInput) => "invalid argument".to_owned(),
@@ -216,7 +238,7 @@ async fn accept(
     context: &Context,
     socket: &Path,
     listener: UnixListener,
-    handler: &Handler,
+    service: &Service,
 ) -> Result<()> {
     let accept_error = |error: io::Error| {
         Error::system(&error).context(format!("accept unix {}: accept", socket.display()))
@@ -240,9 +262,9 @@ async fn accept(
             }
             Err(error) => return Err(accept_error(error)),
         };
-        let (handler, open) = (handler.clone(), open.clone());
-        let service = service_fn(move |request| respond(handler.clone(), open.clone(), request));
-        let connection = builder.serve_connection(TokioIo::new(stream), service);
+        let (service, open) = (service.clone(), open.clone());
+        let serving = service_fn(move |request| respond(service.clone(), open.clone(), request));
+        let connection = builder.serve_connection(TokioIo::new(stream), serving);
         let connection = graceful.watch(connection);
         tokio::spawn(async move {
             // A failed connection concerns only its client, which sees it too.
@@ -259,8 +281,7 @@ async fn accept(
 
 async fn accept_next(listener: &tokio::net::UnixListener) -> io::Result<tokio::net::UnixStream> {
     let accepted = std::future::poll_fn(|context| {
-        let _creating = process::creating();
-        listener.poll_accept(context)
+        process::poll_creating(context, |context| listener.poll_accept(context))
     });
     accepted.await.map(|(stream, _)| stream)
 }
@@ -311,7 +332,7 @@ async fn read_body(mut body: Incoming) -> io::Result<(Vec<u8>, bool)> {
 }
 
 async fn respond(
-    handler: Handler,
+    service: Service,
     open: TaskTracker,
     request: hyper::Request<Incoming>,
 ) -> Result<hyper::Response<Full<Bytes>>, io::Error> {
@@ -333,10 +354,13 @@ async fn respond(
         context,
     };
     // A handler whose client has gone still finishes before the service stops.
-    let response = open
-        .spawn_blocking_on(move || handler(&request), runtime().handle())
-        .await
-        .map_err(io::Error::other)?;
+    let running = match service {
+        Service::Blocking(handler) => {
+            open.spawn_blocking_on(move || handler(&request), runtime().handle())
+        }
+        Service::Task(handler) => open.spawn_on(handler(request), runtime().handle()),
+    };
+    let response = running.await.map_err(io::Error::other)?;
     if response.hang_up {
         return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
     }

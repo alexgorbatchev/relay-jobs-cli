@@ -31,9 +31,6 @@ pub const CANCELED_EXIT: i32 = 130;
 /// The exit code of an infrastructure failure.
 pub const INFRASTRUCTURE_EXIT: i32 = 125;
 
-/// The HTTP status of a service that lacks descriptors, processes or memory.
-pub const OVERLOADED: u16 = 503;
-
 pub const PROTOCOL: i64 = 1;
 pub const POLL_INTERVAL: Duration = Duration::from_millis(25);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);

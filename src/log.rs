@@ -1,7 +1,19 @@
 //! Service diagnostics as `key=value` lines on standard error.
 
-use crate::{cli::Stream, paths, timestamp::Timestamp};
-use std::io::Write;
+use crate::{
+    cli::Stream,
+    error::{Error, Result},
+    paths,
+    timestamp::Timestamp,
+};
+use std::{
+    io::Write,
+    sync::{
+        OnceLock,
+        mpsc::{SyncSender, sync_channel},
+    },
+    time::Duration,
+};
 
 pub fn info(message: &str, fields: &[(&str, &str)]) {
     write("INFO", message, fields);
@@ -15,9 +27,59 @@ pub fn error(message: &str, fields: &[(&str, &str)]) {
     write("ERROR", message, fields);
 }
 
+/// Lines a stuck reader may hold back before further ones are dropped.
+const BACKLOG: usize = 1024;
+
+static WRITER: OnceLock<SyncSender<Entry>> = OnceLock::new();
+
+enum Entry {
+    Line(String),
+    Flush(SyncSender<()>),
+}
+
+/// Writes lines on a thread of their own from now on, so a service never waits
+/// for the reader of its diagnostics.
+pub fn start_writer() -> Result<()> {
+    let (sender, lines) = sync_channel(BACKLOG);
+    std::thread::Builder::new()
+        .spawn(move || {
+            for entry in lines {
+                match entry {
+                    Entry::Line(line) => print(&line),
+                    // A caller that stopped waiting needs no answer.
+                    Entry::Flush(done) => drop(done.try_send(())),
+                }
+            }
+        })
+        .map_err(|error| Error::system(&error).context("start threads"))?;
+    // Only a service starts it, and only once.
+    let _ = WRITER.set(sender);
+    Ok(())
+}
+
+/// Waits a moment for lines that are still to be written.
+pub fn flush() {
+    if let Some(writer) = WRITER.get() {
+        let (done, flushed) = sync_channel(1);
+        if writer.try_send(Entry::Flush(done)).is_ok() {
+            let _ = flushed.recv_timeout(FLUSH_LIMIT);
+        }
+    }
+}
+
+const FLUSH_LIMIT: Duration = Duration::from_secs(1);
+
 fn write(level: &str, message: &str, fields: &[(&str, &str)]) {
     let time = (!cli_deps::is_agent_mode()).then(Timestamp::local);
     let line = line(time, level, message, fields);
+    match WRITER.get() {
+        // A full backlog means that nobody reads.
+        Some(writer) => drop(writer.try_send(Entry::Line(line))),
+        None => print(&line),
+    }
+}
+
+fn print(line: &str) {
     // Diagnostics have nowhere else to go when standard error is closed.
     let _ = Stream::errors().write_all(line.as_bytes());
 }

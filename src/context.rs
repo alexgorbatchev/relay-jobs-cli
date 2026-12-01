@@ -1,8 +1,9 @@
 //! Cancellation and deadlines for blocking operations.
 //!
-//! Job logic runs on ordinary threads because its locks and durable writes
-//! block. Network and process work runs on one shared runtime that those
-//! threads wait on, always bounded by a [`Context`].
+//! Network and process work runs as tasks of one shared runtime, always bounded
+//! by a [`Context`]. Locks, durable writes and process starts block, so they run
+//! on blocking threads, which wait for tasks with [`block_on`]; tasks wait for
+//! them with [`blocking`].
 
 use crate::error::{Error, Result};
 use std::{
@@ -63,7 +64,7 @@ pub fn prepare_service() -> Result<()> {
         }
     };
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(reserve))
-        .map_err(|_| Error::new("start threads: resource temporarily unavailable").exhausted())
+        .map_err(|_| Error::new("start threads: resource temporarily unavailable"))
 }
 
 /// How long starting threads may take before the service goes on with fewer.

@@ -13,7 +13,10 @@ use crate::{
 use std::{
     ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
-    os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
+    os::unix::{
+        fs::OpenOptionsExt,
+        process::{CommandExt, ExitStatusExt},
+    },
     path::Path,
     process::{ExitStatus, Stdio},
     time::Duration,
@@ -83,7 +86,7 @@ fn start_and_wait(
     };
     let spec = &record.request.spec;
     // A relative program is relative to the directory the command starts in.
-    let mut command = tokio::process::Command::new(&prepared.program);
+    let mut command = std::process::Command::new(&prepared.program);
     command
         .args(&spec.command[1..])
         .current_dir(&prepared.directory)
@@ -92,13 +95,10 @@ fn start_and_wait(
         .stdout(stream(out)?)
         .stderr(stream(err)?)
         .process_group(0);
+    let mut child = process::spawn(&mut command, &prepared.program)
+        .map_err(|error| process::start_error(&prepared.program, &error))?;
+    let group = child.group();
     block_on(async {
-        let mut child = process::spawn(&mut command, &prepared.program)
-            .map_err(|error| Error::path("fork/exec", Path::new(&prepared.program), &error))?;
-        let group = child
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .and_then(rustix::process::Pid::from_raw);
         let status = match context.run(child.wait()).await {
             Ok(status) => status,
             Err(_) => {
@@ -107,7 +107,7 @@ fn start_and_wait(
                     Ok(status) => status,
                     Err(_) => {
                         // It may exit on its own meanwhile; only its status matters.
-                        let _ = child.start_kill();
+                        let _ = child.kill();
                         child.wait().await
                     }
                 }

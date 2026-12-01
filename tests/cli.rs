@@ -69,7 +69,7 @@ impl Cluster {
             &dir.path().join("state"),
             vec![worker_config("test", &worker_api.socket_text(), &["linux"])],
         );
-        let api = Endpoint::new(coordinator::handler(&coordinator, &coordinator.context));
+        let api = Endpoint::service(coordinator::handler(&coordinator, &coordinator.context));
         Self {
             cli: Cli::new(),
             source: Source::new(),
@@ -406,7 +406,7 @@ fn receipt(id: &str, state: &str, created: Timestamp, updated: Timestamp) -> Rec
 fn receipts_are_presented_newest_first() {
     let dir = tempfile::tempdir().unwrap();
     let coordinator = coordinator(&dir.path().join("state"), vec![]);
-    let api = Endpoint::new(coordinator::handler(&coordinator, &coordinator.context));
+    let api = Endpoint::service(coordinator::handler(&coordinator, &coordinator.context));
     let socket = api.socket_text();
     let cli = Cli::new();
     let list = ["job", "list", "--socket", &socket];
@@ -527,7 +527,7 @@ fn listing_allows_for_the_configured_budget() {
         &dir.path().join("state"),
         vec![worker_config("slow", &slow.socket_text(), &[])],
     );
-    let api = Endpoint::new(coordinator::handler(&coordinator, &coordinator.context));
+    let api = Endpoint::service(coordinator::handler(&coordinator, &coordinator.context));
     let socket = api.socket_text();
     let cli = Cli::new();
     let config = cli.path("config.toml");
@@ -1055,6 +1055,74 @@ fn services_raise_their_file_limit_and_children_keep_the_original() {
     cli.agent(&["worker", "list", "--socket", socket_text]);
     assert_eq!(fs::read_to_string(&seen).unwrap(), "200\n");
     assert!(service.stop().status.success());
+}
+
+#[test]
+fn unread_diagnostics_do_not_stop_a_service() {
+    if root_user() {
+        return;
+    }
+    let cli = Cli::new();
+    let (config, state) = (cli.path("config.toml"), cli.path("state"));
+    let socket = cli.path("api");
+    let workers = "[[workers]]\nname = \"gone\"\nsocket = \"/missing/api\"\n";
+    fs::write(&config, workers).unwrap();
+    // Jobs whose end cannot be saved, so each monitor reports a failure.
+    let store = Store::new(&state);
+    let source = Source::new();
+    let mut jobs = Vec::new();
+    for _ in 0..12 {
+        let record = Record {
+            request: source.request(&["true"]),
+            state: "queued".into(),
+            ..Record::default()
+        };
+        store.put(&record).unwrap();
+        jobs.push(store.path(record.id(), ""));
+    }
+    let mode = |mode| {
+        for job in &jobs {
+            fs::set_permissions(job, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        }
+    };
+    mode(0o500);
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut filler = writer.try_clone().unwrap();
+    // Nobody reads the pipe, and it is full.
+    let filling =
+        std::thread::spawn(
+            move || {
+                while std::io::Write::write_all(&mut filler, &[b'.'; 4096]).is_ok() {}
+            },
+        );
+    std::thread::sleep(Duration::from_millis(200));
+    let args = [
+        "coordinator",
+        "serve",
+        "--config",
+        config.to_str().unwrap(),
+        "--socket",
+        socket.to_str().unwrap(),
+        "--state",
+        state.to_str().unwrap(),
+    ];
+    let child = cli.command(&args).stderr(writer).spawn().unwrap();
+    let service = Service::started(child);
+    wait_for("the service", || connects(&socket));
+    std::thread::sleep(Duration::from_millis(500));
+    let rpc = Rpc::new(&socket).limited(Duration::from_secs(5));
+    let listed = rpc.get::<Vec<Record>>(&background(), "/jobs");
+    let absent = rpc.get::<Record>(&background(), "/nowhere");
+    let began = std::time::Instant::now();
+    let stopped = service.stop();
+    let elapsed = began.elapsed();
+    drop(reader);
+    filling.join().unwrap();
+    mode(0o700);
+    assert_eq!(listed.unwrap().len(), 12);
+    assert_eq!(absent.unwrap_err().api_status(), Some(404));
+    assert!(stopped.status.success());
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
 }
 
 #[test]

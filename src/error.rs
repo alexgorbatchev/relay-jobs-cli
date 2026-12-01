@@ -16,8 +16,8 @@ pub enum Kind {
     NotFound,
     AlreadyExists,
     PermissionDenied,
-    /// The system is out of descriptors, processes or memory. What failed did
-    /// not happen and can be tried again.
+    /// This process lacks the descriptors or memory for a new connection, so
+    /// nothing is known about its peer.
     Exhausted,
     /// A nonblocking lock is held elsewhere.
     LockBusy,
@@ -119,14 +119,6 @@ impl Error {
         }
     }
 
-    /// Says that a failed attempt can be repeated once resources are available.
-    pub fn exhausted(self) -> Self {
-        Self {
-            kind: Kind::Exhausted,
-            ..self
-        }
-    }
-
     /// Adds context before the message. A wrapped filesystem error no longer
     /// says that the caller's own resource is missing or taken, so those kinds
     /// do not survive; API, cancellation, lock and connection kinds do.
@@ -169,7 +161,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Whether an operation failed only because a system limit was reached.
+/// Whether this process or system lacks descriptors or memory.
 pub fn exhausted(error: &io::Error) -> bool {
     use rustix::io::Errno;
     [Errno::MFILE, Errno::NFILE, Errno::NOBUFS, Errno::NOMEM]
@@ -178,9 +170,6 @@ pub fn exhausted(error: &io::Error) -> bool {
 }
 
 fn kind_of(error: &io::Error) -> Kind {
-    if exhausted(error) {
-        return Kind::Exhausted;
-    }
     match error.kind() {
         io::ErrorKind::NotFound => Kind::NotFound,
         io::ErrorKind::AlreadyExists => Kind::AlreadyExists,
@@ -255,9 +244,8 @@ mod tests {
         assert_eq!(reason(&io::Error::other("custom")), "custom");
         assert!(Error::system(&io::Error::from_raw_os_error(17)).is(Kind::AlreadyExists));
         assert!(Error::system(&io::Error::from_raw_os_error(13)).is(Kind::PermissionDenied));
-        let full = Error::system(&io::Error::from_raw_os_error(24)).context("open");
-        assert!(full.is(Kind::Exhausted), "{full}");
-        assert!(Error::new("later").exhausted().is(Kind::Exhausted));
+        assert!(exhausted(&io::Error::from_raw_os_error(24)));
+        assert!(!exhausted(&io::Error::from_raw_os_error(11)));
     }
 
     #[test]
