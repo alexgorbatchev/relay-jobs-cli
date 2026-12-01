@@ -2,34 +2,172 @@
 
 use crate::{
     context::{Context, block_on},
-    error::{Error, Result},
+    error::{Error, Result, exhausted},
     paths,
 };
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use std::{
-    ffi::{OsStr, OsString},
+    collections::BTreeMap,
+    ffi::{CString, OsStr, OsString},
+    io,
+    os::unix::ffi::OsStrExt,
+    path::Path,
     process::Stdio,
+    sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard},
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
+
+/// Keeps a descriptor that is being created from reaching a child started at
+/// the same moment: some systems mark it close-on-exec only afterwards.
+static DESCRIPTORS: RwLock<()> = RwLock::new(());
+
+/// The limit on open files this process started with.
+static ORIGINAL_LIMIT: OnceLock<Rlimit> = OnceLock::new();
+
+/// Held while a descriptor is created and marked close-on-exec.
+pub fn creating() -> RwLockReadGuard<'static, ()> {
+    DESCRIPTORS.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Raises the limit on open files as far as this process may. Programs it
+/// starts get the original limit back.
+pub fn raise_file_limit() {
+    let original = getrlimit(Resource::Nofile);
+    let maximum = original.maximum.unwrap_or(1 << 20);
+    let current = original.current.unwrap_or(u64::MAX);
+    let mut wanted = maximum;
+    // Some systems refuse their own maximum in favor of a lower kernel limit.
+    while wanted > current {
+        let raised = Rlimit {
+            current: Some(wanted),
+            maximum: original.maximum,
+        };
+        if setrlimit(Resource::Nofile, raised).is_ok() {
+            // Only the first call sees the limit the process started with.
+            let _ = ORIGINAL_LIMIT.set(original);
+            return;
+        }
+        wanted /= 2;
+    }
+}
+
+/// Lets this process wait for its children even if its parent ignored theirs.
+pub fn observe_children() -> Result<()> {
+    signal_hook::flag::register(signal_hook::consts::SIGCHLD, Arc::default())
+        .map(drop)
+        .map_err(|error| Error::system(&error))
+}
+
+/// Everything `execve` needs, prepared before forking.
+struct Image {
+    path: CString,
+    _strings: Vec<CString>,
+    argv: Vec<*const libc::c_char>,
+    envp: Vec<*const libc::c_char>,
+    limit: Option<Rlimit>,
+}
+
+// SAFETY: the pointers refer to heap buffers of the strings in the same value,
+// which are never changed or moved out of it.
+unsafe impl Send for Image {}
+// SAFETY: as above; the value is only read.
+unsafe impl Sync for Image {}
+
+impl Image {
+    fn new(command: &std::process::Command, arg0: &OsStr) -> io::Result<Self> {
+        let text = |value: &OsStr| {
+            CString::new(value.as_bytes()).map_err(|_| io::Error::from(rustix::io::Errno::INVAL))
+        };
+        let mut environment: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        for (name, value) in command.get_envs() {
+            match value {
+                Some(value) => environment.insert(name.to_owned(), value.to_owned()),
+                None => environment.remove(name),
+            };
+        }
+        let argv = std::iter::once(arg0)
+            .chain(command.get_args())
+            .map(text)
+            .collect::<io::Result<Vec<_>>>()?;
+        let envp = environment
+            .iter()
+            .map(|(name, value)| {
+                let mut entry = name.clone();
+                entry.push("=");
+                entry.push(value);
+                text(&entry)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let pointers = |strings: &[CString]| -> Vec<_> {
+            let ends = std::iter::once(std::ptr::null());
+            strings
+                .iter()
+                .map(|text| text.as_ptr())
+                .chain(ends)
+                .collect()
+        };
+        Ok(Self {
+            path: text(command.get_program())?,
+            argv: pointers(&argv),
+            envp: pointers(&envp),
+            _strings: argv.into_iter().chain(envp).collect(),
+            limit: ORIGINAL_LIMIT.get().copied(),
+        })
+    }
+
+    /// Becomes the program. Runs in a forked child, so it only makes system
+    /// calls; it returns only on failure.
+    fn exec(&self) -> io::Error {
+        for signal in 1..32 {
+            if signal != libc::SIGKILL && signal != libc::SIGSTOP {
+                // SAFETY: restoring a default disposition has no preconditions
+                // and is async-signal-safe.
+                unsafe { libc::signal(signal, libc::SIG_DFL) };
+            }
+        }
+        if let Some(limit) = self.limit {
+            // A program with a higher limit than asked still runs.
+            let _ = setrlimit(Resource::Nofile, limit);
+        }
+        // SAFETY: the path and both null-terminated arrays outlive the call.
+        unsafe { libc::execve(self.path.as_ptr(), self.argv.as_ptr(), self.envp.as_ptr()) };
+        io::Error::last_os_error()
+    }
+}
+
+/// Starts a command with default signal handling and the original limit on open
+/// files. A file that is not executable as it is fails to start, rather than
+/// being handed to a shell.
+pub fn spawn(
+    command: &mut tokio::process::Command,
+    arg0: &OsStr,
+) -> io::Result<tokio::process::Child> {
+    let image = Image::new(command.as_std(), arg0)?;
+    // SAFETY: `exec` only makes async-signal-safe system calls on values
+    // prepared before the fork.
+    unsafe {
+        command.pre_exec(move || Err(image.exec()));
+    }
+    let _alone = DESCRIPTORS.write().unwrap_or_else(PoisonError::into_inner);
+    command.spawn()
+}
 
 /// Starts building a command that resolves its program, and every program it
 /// runs itself, on the given search path.
 pub fn command(program: &OsStr, search: &OsStr) -> Result<tokio::process::Command> {
     let path = paths::look_path(program, search)?;
     let mut command = tokio::process::Command::new(&path);
-    command
-        .arg0(program)
-        .env("PATH", search)
-        .stdin(Stdio::null());
+    command.env("PATH", search).stdin(Stdio::null());
     Ok(command)
 }
 
 /// Names the program in a failure to start it.
-pub fn start_error(command: &tokio::process::Command, error: &std::io::Error) -> Error {
-    Error::path(
-        "fork/exec",
-        std::path::Path::new(command.as_std().get_program()),
-        error,
-    )
+pub fn start_error(program: &OsStr, error: &io::Error) -> Error {
+    let failure = Error::path("fork/exec", Path::new(program), error);
+    if exhausted(error) || error.kind() == io::ErrorKind::WouldBlock {
+        return failure.exhausted();
+    }
+    failure
 }
 
 pub struct Output {
@@ -70,20 +208,26 @@ pub fn output<S: AsRef<OsStr>>(
     if let Err(error) = context.check() {
         return Output::failed(error);
     }
-    let mut command = match command(OsStr::new(program), search) {
+    let program = OsStr::new(program);
+    let mut command = match command(program, search) {
         Ok(command) => command,
         Err(error) => return Output::failed(error),
     };
     command.args(args);
-    block_on(captured(context, command, capture))
+    block_on(captured(context, command, program, capture))
 }
 
 async fn captured(
     context: &Context,
     mut command: tokio::process::Command,
+    program: &OsStr,
     capture: Capture,
 ) -> Output {
-    let spawned = std::io::pipe().and_then(|(reader, writer)| {
+    let pipe = {
+        let _creating = creating();
+        io::pipe()
+    };
+    let spawned = pipe.and_then(|(reader, writer)| {
         if capture == Capture::Combined {
             command.stderr(writer.try_clone()?);
         } else {
@@ -91,7 +235,7 @@ async fn captured(
         }
         command.stdout(writer);
         let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into())?;
-        Ok((reader, command.spawn()))
+        Ok((reader, spawn(&mut command, program)))
     });
     let (mut reader, spawned) = match spawned {
         Ok(spawned) => spawned,
@@ -99,7 +243,9 @@ async fn captured(
     };
     let mut child = match spawned {
         Ok(child) => child,
-        Err(error) => return Output::failed(start_error(&command, &error)),
+        Err(error) => {
+            return Output::failed(start_error(command.as_std().get_program(), &error));
+        }
     };
     // The command keeps its copies of the pipe's write end until it is dropped.
     drop(command);
@@ -126,10 +272,7 @@ async fn captured(
     Output { data, result }
 }
 
-async fn read_all(
-    reader: &mut (impl AsyncRead + Unpin),
-    data: &mut Vec<u8>,
-) -> std::io::Result<()> {
+async fn read_all(reader: &mut (impl AsyncRead + Unpin), data: &mut Vec<u8>) -> io::Result<()> {
     reader.read_to_end(data).await.map(drop)
 }
 
@@ -190,6 +333,45 @@ mod tests {
         );
         let error = failed.result.unwrap_err();
         assert!(error.message().starts_with("fork/exec "), "{error}");
+    }
+
+    #[test]
+    fn files_without_an_interpreter_do_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("script");
+        std::fs::write(&script, "echo ran\n").unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&script, mode).unwrap();
+        let name = script.to_str().unwrap();
+        let context = Context::background();
+        let refused = output(&context, name, &[""; 0], OsStr::new(""), Capture::Stdout);
+        assert_eq!(
+            refused.result.unwrap_err().message(),
+            format!("fork/exec {name}: exec format error")
+        );
+    }
+
+    #[test]
+    fn programs_see_their_own_name_and_environment() {
+        let context = Context::background();
+        let search = paths::search_path();
+        let script = ["-c", "printf '%s ' \"$0\" \"$@\"", "name", "a b", ""];
+        let shown = output(&context, "sh", &script, &search, Capture::Stdout);
+        assert_eq!(shown.text(), "name a b  ");
+        let mut command = command(OsStr::new("sh"), &search).unwrap();
+        command.env_remove("HOME").env("ADDED", "x=y");
+        command.args(["-c", "printf '%s:%s' \"${HOME-unset}\" \"$ADDED\""]);
+        let shown = block_on(captured(
+            &context,
+            command,
+            OsStr::new("sh"),
+            Capture::Stdout,
+        ));
+        assert_eq!(shown.text(), "unset:x=y");
+        let invalid = output(&context, "sh", &["a\0b"], &search, Capture::Stdout);
+        assert!(invalid.result.is_err());
+        let busy = io::Error::from_raw_os_error(libc::EAGAIN);
+        assert!(start_error(OsStr::new("x"), &busy).is(crate::error::Kind::Exhausted));
     }
 
     #[test]

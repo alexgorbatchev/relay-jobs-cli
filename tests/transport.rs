@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use relay_jobs::{
-    context::Context,
+    context::{Context, block_on},
     error::Kind,
     job::{
         model::{Health, PROTOCOL, Record, Request, new_id},
@@ -326,9 +326,7 @@ fn health_is_bounded_and_checks_the_protocol() {
         let config = worker_config("w", &stalled.socket_text(), &[]);
         let transport = Transport::new(config, timeout, search.clone());
         let began = Instant::now();
-        let error = transport
-            .health(&background(), &Request::default())
-            .unwrap_err();
+        let error = block_on(transport.health(&background(), &Request::default())).unwrap_err();
         assert!(error.is(Kind::DeadlineExceeded));
         assert!(began.elapsed() >= budget / 2);
         assert!(began.elapsed() < budget + Duration::from_secs(5));
@@ -343,9 +341,9 @@ fn health_is_bounded_and_checks_the_protocol() {
     }));
     let config = worker_config("w", &mismatched.socket_text(), &[]);
     let transport = Transport::new(config, None, search);
-    let (health, error) = transport
-        .health_within(&background(), &Request::default(), PATIENCE)
-        .unwrap_err();
+    let (context, request) = (background(), Request::default());
+    let probe = transport.health_within(&context, &request, PATIENCE);
+    let (health, error) = block_on(probe).unwrap_err();
     assert_eq!(health.slots, 3);
     assert_eq!(
         (error.api_status(), error.message()),
@@ -403,7 +401,7 @@ fn tunnels_carry_jobs_and_synchronization() {
     request.spec.exclude = vec!["it's $excluded".into()];
     fs::write(source.path().join("dirty"), "dirty input").unwrap();
     fs::write(source.path().join("it's $excluded"), "local").unwrap();
-    let health = transport.health(&background(), &request).unwrap();
+    let health = block_on(transport.health(&background(), &request)).unwrap();
     assert_eq!(health.protocol, PROTOCOL);
     transport.connect(&background()).unwrap();
     let log = || fs::read_to_string(dir.path().join("log")).unwrap();
@@ -416,10 +414,14 @@ fn tunnels_carry_jobs_and_synchronization() {
         assert!(first.contains(part), "{first}");
     }
     assert!(first.trim_end().ends_with(" builder"));
+    // The sockets stay private whatever the umask.
+    let master = Path::new(first.split(' ').nth(2).unwrap());
+    let directory = fs::metadata(master.parent().unwrap()).unwrap();
+    assert_eq!(directory.mode() & 0o777, 0o700);
     let record: Record = transport
         .call(&background(), hyper::Method::POST, "/jobs", Some(&request))
         .unwrap();
-    transport.sync(&background(), &record).unwrap();
+    block_on(transport.sync(&background(), &record)).unwrap();
     let workspace = Path::new(&record.workspace);
     assert_eq!(fs::read(workspace.join("dirty")).unwrap(), b"dirty input");
     assert!(!workspace.join("it's $excluded").exists());
@@ -431,7 +433,7 @@ fn tunnels_carry_jobs_and_synchronization() {
     );
     // The receiver refuses a reservation whose workspace is in use.
     let guard = sync_guard(&worker.store, record.id()).unwrap().0;
-    let error = transport.sync(&background(), &record).unwrap_err();
+    let error = block_on(transport.sync(&background(), &record)).unwrap_err();
     assert!(error.message().starts_with("sync failed: "), "{error}");
     drop(guard);
     if native_manager() {
@@ -454,7 +456,7 @@ fn tunnels_carry_jobs_and_synchronization() {
     transport.close();
     transport.close();
     // A closed connection is replaced on the next use.
-    transport.health(&background(), &request).unwrap();
+    block_on(transport.health(&background(), &request)).unwrap();
     transport.close();
 }
 
@@ -481,11 +483,11 @@ fn a_dead_tunnel_is_replaced() {
     );
     let transport = ssh_transport(&endpoint.socket_text(), search, PATIENCE);
     let request = Request::default();
-    transport.health(&background(), &request).unwrap();
+    block_on(transport.health(&background(), &request)).unwrap();
     fs::write(&ended, "").unwrap();
     wait_for("the tunnel to end", || !ended.exists());
     wait_for("a new tunnel", || {
-        transport.health(&background(), &request).unwrap();
+        block_on(transport.health(&background(), &request)).unwrap();
         fs::read_to_string(dir.path().join("log"))
             .unwrap()
             .lines()
@@ -540,7 +542,7 @@ fn unusable_tunnels_are_classified() {
             fs::read_to_string(dir.path().join("log")).is_ok_and(|log| log.lines().count() == 4)
         });
         let short = background().timeout(Duration::from_millis(20));
-        let error = transport.health(&short, &Request::default()).unwrap_err();
+        let error = block_on(transport.health(&short, &Request::default())).unwrap_err();
         assert!(error.is(Kind::DeadlineExceeded));
     });
     let empty = tempfile::tempdir().unwrap();
@@ -557,19 +559,66 @@ fn unusable_tunnels_are_classified() {
 }
 
 #[test]
+fn closing_does_not_wait_for_processes_ssh_left_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let search = ssh_stand_in(dir.path());
+    let worker = test_worker(1);
+    let endpoint = Endpoint::worker(&worker);
+    let tool = dir.path().join("tools/ssh");
+    let script = fs::read_to_string(&tool).unwrap();
+    // A helper keeps the diagnostics open after ssh is gone.
+    let helper = format!(
+        "sleep 60 & echo $! > '{}/helper'; exec sleep 300",
+        dir.path().display()
+    );
+    write_tool(&tool, &script.replacen("exec sleep 300", &helper, 1));
+    let transport = ssh_transport(&endpoint.socket_text(), search, PATIENCE);
+    block_on(transport.health(&background(), &Request::default())).unwrap();
+    let read = || fs::read_to_string(dir.path().join("helper")).unwrap_or_default();
+    wait_for("the helper", || read().ends_with('\n'));
+    let helper = read();
+    let began = Instant::now();
+    transport.close();
+    assert!(began.elapsed() < Duration::from_secs(20));
+    signal_process(helper.trim().parse().unwrap(), "KILL");
+}
+
+#[test]
+fn oversized_requests_are_refused_readably() {
+    let worker = test_worker(1);
+    let endpoint = Endpoint::worker(&worker);
+    for size in [(1 << 20) + 1, (1 << 20) + (200 << 10), 3 << 20] {
+        let mut stream = UnixStream::connect(&endpoint.socket).unwrap();
+        write!(
+            stream,
+            "POST /jobs HTTP/1.1\r\nHost: unix\r\nContent-Length: {size}\r\n\r\n"
+        )
+        .unwrap();
+        // The whole request is sent before anything is read.
+        stream.write_all(&vec![b' '; size]).unwrap();
+        let mut reply = [0; 64];
+        let count = stream.read(&mut reply).unwrap();
+        let reply = text(&reply[..count]);
+        assert!(reply.starts_with("HTTP/1.1 400 "), "{size}: {reply}");
+    }
+}
+
+#[test]
 fn locks_survive_their_owner_in_a_child() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lock");
     let lock = Lock::try_acquire(&path).unwrap();
-    let mut command = tokio::process::Command::new("sleep");
+    let mut command =
+        relay_jobs::process::command("sleep".as_ref(), &relay_jobs::paths::search_path()).unwrap();
     command.arg("300");
     relay_jobs::job::transport::share_lock(&mut command, &lock).unwrap();
-    let mut child = relay_jobs::context::block_on(async { command.spawn().unwrap() });
+    let mut child =
+        block_on(async { relay_jobs::process::spawn(&mut command, "sleep".as_ref()).unwrap() });
     drop(command);
     drop(lock);
     let busy = Lock::try_acquire(&path).unwrap_err();
     assert!(busy.is(Kind::LockBusy));
-    relay_jobs::context::block_on(async { child.kill().await.unwrap() });
+    block_on(async { child.kill().await.unwrap() });
     wait_for("the child's copy to close", || {
         Lock::try_acquire(&path).is_ok()
     });

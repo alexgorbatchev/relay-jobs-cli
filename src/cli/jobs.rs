@@ -38,8 +38,7 @@ fn request(parsed: &Parsed, named: bool) -> Result<Request> {
             return Err(Error::new("one job name required"));
         };
         let file = parsed.text("project").unwrap_or("relay-jobs.toml".as_ref());
-        let mut file = source.join(file.to_string_lossy().trim_start_matches('/'));
-        file = paths::clean(&file);
+        let file = paths::join(&source, file.to_string_lossy().trim_start_matches('/'));
         let mut project: Project = json::read_toml(&file)?;
         spec = project
             .jobs
@@ -91,7 +90,7 @@ pub fn submit(session: &mut Session, parsed: &Parsed, named: bool) -> Result<()>
     let submitted: Result<Record> =
         rpc.call(&session.context, Method::POST, "/jobs", Some(&request));
     let record = submitted.map_err(|error| {
-        if error.is(Kind::Dial) {
+        if error.is(Kind::Dial) || error.is(Kind::Exhausted) {
             // No request bytes were sent, so the coordinator cannot have accepted it.
             return error.context(format!(
                 "coordinator unavailable at {}; job {id} was not submitted",

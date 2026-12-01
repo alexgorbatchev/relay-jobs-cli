@@ -4,16 +4,16 @@
 //! that ends when the client disconnects, so an abandoned request stops waiting
 //! but still records its outcome.
 
-use super::store::Lock;
+use super::{model::OVERLOADED, store::Lock};
 use crate::{
     context::{Context, block_on, runtime},
-    error::{Error, Kind, Result},
+    error::{Error, Kind, Result, exhausted},
     json::{self, Shaped},
-    paths,
+    paths, process,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::{Method, header, service::service_fn};
+use hyper::{Method, body::Incoming, header, service::service_fn};
 use hyper_util::{rt::TokioIo, server::graceful::GracefulShutdown};
 use serde::Serialize;
 use std::{
@@ -27,6 +27,10 @@ use std::{
 use tokio_util::task::TaskTracker;
 
 const BODY_LIMIT: usize = 1 << 20;
+/// What remains of an oversized body is read up to here, and then only for the
+/// delay that lets its sender notice the reply.
+const DISCARD_LIMIT: usize = 256 << 10;
+const DISCARD_DELAY: Duration = Duration::from_millis(500);
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 
 pub struct Request {
@@ -134,6 +138,7 @@ impl Response {
         let status = match error.kind() {
             Kind::Api(status) => status,
             Kind::NotFound => 404,
+            Kind::Exhausted => OVERLOADED,
             _ => 500,
         };
         Self::failure(status, error.message())
@@ -187,7 +192,11 @@ impl Drop for Bound {
 }
 
 fn bind(socket: &Path) -> Result<(UnixListener, Bound)> {
-    let listener = UnixListener::bind(socket).map_err(|error| {
+    let bound = {
+        let _creating = process::creating();
+        UnixListener::bind(socket)
+    };
+    let listener = bound.map_err(|error| {
         let why = match (error.raw_os_error(), error.kind()) {
             (None, io::ErrorKind::InvalidInput) => "invalid argument".to_owned(),
             _ => crate::error::reason(&error),
@@ -219,12 +228,12 @@ async fn accept(
     // Clients keep idle connections between polls, so idling is not an error.
     builder.header_read_timeout(None);
     loop {
-        let accepted = match context.run(listener.accept()).await {
+        let accepted = match context.run(accept_next(&listener)).await {
             Err(_) => break,
             Ok(accepted) => accepted,
         };
         let stream = match accepted {
-            Ok((stream, _)) => stream,
+            Ok(stream) => stream,
             Err(error) if transient(&error) => {
                 tokio::time::sleep(Duration::from_millis(5)).await;
                 continue;
@@ -248,36 +257,66 @@ async fn accept(
     Ok(())
 }
 
+async fn accept_next(listener: &tokio::net::UnixListener) -> io::Result<tokio::net::UnixStream> {
+    let accepted = std::future::poll_fn(|context| {
+        let _creating = process::creating();
+        listener.poll_accept(context)
+    });
+    accepted.await.map(|(stream, _)| stream)
+}
+
 /// Accept failures that concern one connection or pass on their own.
 fn transient(error: &io::Error) -> bool {
-    let exhausted = [
-        rustix::io::Errno::MFILE,
-        rustix::io::Errno::NFILE,
-        rustix::io::Errno::NOBUFS,
-        rustix::io::Errno::NOMEM,
-    ]
-    .iter()
-    .any(|errno| error.raw_os_error() == Some(errno.raw_os_error()));
-    exhausted
+    exhausted(error)
         || matches!(
             error.kind(),
             io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
         )
 }
 
+/// Reads a request body. An oversized one is discarded up to a bound, so its
+/// sender gets to read the refusal instead of a broken connection.
+async fn read_body(mut body: Incoming) -> io::Result<(Vec<u8>, bool)> {
+    let mut data = Vec::new();
+    let mut discarded = 0;
+    let mut deadline = None;
+    loop {
+        let frame = match deadline {
+            None => body.frame().await,
+            Some(at) => match tokio::time::timeout_at(at, body.frame()).await {
+                Ok(frame) => frame,
+                Err(_) => return Ok((Vec::new(), true)),
+            },
+        };
+        let Some(frame) = frame else {
+            return Ok(match discarded {
+                0 => (data, false),
+                _ => (Vec::new(), true),
+            });
+        };
+        let frame = frame.map_err(io::Error::other)?;
+        let Some(chunk) = frame.data_ref() else {
+            continue;
+        };
+        if discarded == 0 && data.len() + chunk.len() <= BODY_LIMIT {
+            data.extend_from_slice(chunk);
+            continue;
+        }
+        discarded += chunk.len();
+        data.clear();
+        if discarded > DISCARD_LIMIT && deadline.is_none() {
+            deadline = Some(tokio::time::Instant::now() + DISCARD_DELAY);
+        }
+    }
+}
+
 async fn respond(
     handler: Handler,
     open: TaskTracker,
-    request: hyper::Request<hyper::body::Incoming>,
+    request: hyper::Request<Incoming>,
 ) -> Result<hyper::Response<Full<Bytes>>, io::Error> {
     let (parts, body) = request.into_parts();
-    let (body, body_too_large) = match http_body_util::Limited::new(body, BODY_LIMIT)
-        .collect()
-        .await
-    {
-        Ok(body) => (body.to_bytes().to_vec(), false),
-        Err(_) => (Vec::new(), true),
-    };
+    let (body, body_too_large) = read_body(body).await?;
     let query = parts.uri.query().unwrap_or_default();
     let head = parts.method == Method::HEAD;
     let context = Context::background();

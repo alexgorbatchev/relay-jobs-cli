@@ -225,6 +225,51 @@ fn commands_run_in_the_job_environment() {
 }
 
 #[test]
+fn scripts_without_an_interpreter_do_not_run() {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let worker = test_worker(1);
+    let source = Source::new();
+    let request = source.request(&["./script"]);
+    let record = starting(&worker, &request);
+    write_tool(
+        &std::path::Path::new(&record.workspace).join("script"),
+        "echo ran\n",
+    );
+    execute(&background(), &worker.store, &request.id).unwrap();
+    let finished = worker.store.get(&request.id).unwrap();
+    assert_eq!(
+        (finished.state.as_str(), finished.exit_code),
+        ("failed", 125)
+    );
+    assert_eq!(finished.error, "fork/exec ./script: exec format error");
+}
+
+#[test]
+fn workspace_paths_have_one_spelling() {
+    let worker = test_worker_with(2, |worker, dir| {
+        worker.cache = format!("{}/x/./a/../cache//", dir.display()).into();
+    });
+    let source = Source::new();
+    let request = source.request(&["true"]);
+    let record = worker.prepare(&request).unwrap();
+    let clean = worker
+        .dir
+        .path()
+        .join("x/cache/workspaces")
+        .join(relay_jobs::job::model::workspace_key(&request.source));
+    assert_eq!(record.workspace, clean.to_str().unwrap());
+    // Receipts with that spelling are recognized, and so is their workspace.
+    let error = worker.prepare(&source.request(&["true"])).unwrap_err();
+    assert_eq!(error.message(), "workspace busy");
+    worker.cancel(&background(), &request.id).unwrap();
+    let future = Timestamp::utc().plus(Span::from_hours(24 * 40));
+    worker.cleanup(&background(), future).outcome().unwrap();
+    assert!(!clean.exists());
+}
+
+#[test]
 fn unrunnable_commands_fail_with_infrastructure_status() {
     type Setup = fn(&Worker, &mut Record);
     let cases: [(&str, Setup, &str); 6] = [
@@ -614,7 +659,7 @@ fn synchronization_transfers_every_change() {
     fs::write(source.path().join("deleted"), "delete").unwrap();
     let record = worker.prepare(&request).unwrap();
     let transport = transport(&worker);
-    transport.sync(&background(), &record).unwrap();
+    block_on(transport.sync(&background(), &record)).unwrap();
     let workspace = std::path::Path::new(&record.workspace);
     let copied = workspace.join("input");
     let modified = fs::metadata(&copied).unwrap().modified().unwrap();
@@ -631,14 +676,14 @@ fn synchronization_transfers_every_change() {
     fs::remove_file(source.path().join("deleted")).unwrap();
     fs::write(source.path().join("added"), "new").unwrap();
     fs::set_permissions(&input, fs::Permissions::from_mode(0o644)).unwrap();
-    transport.sync(&background(), &record).unwrap();
+    block_on(transport.sync(&background(), &record)).unwrap();
     assert_eq!(fs::read(&copied).unwrap(), b"BBBB");
     assert_eq!(fs::metadata(&copied).unwrap().mode() & 0o777, 0o644);
     assert!(workspace.join("added").exists());
     assert!(!workspace.join("deleted").exists());
     assert!(workspace.join("cache/dep").exists());
     fs::remove_dir_all(source.path()).unwrap();
-    assert!(transport.sync(&background(), &record).is_err());
+    assert!(block_on(transport.sync(&background(), &record)).is_err());
 }
 
 #[test]
@@ -660,7 +705,7 @@ fn a_local_transfer_keeps_the_workspace_locked_if_its_parent_dies() {
     let record = worker.prepare(&source.request(&["true"])).unwrap();
     let transport = transport(&worker);
     std::thread::scope(|scope| {
-        let sync = scope.spawn(|| transport.sync(&background(), &record));
+        let sync = scope.spawn(|| block_on(transport.sync(&background(), &record)));
         wait_for("the transfer", || worker.dir.path().join("up").exists());
         let busy = worker.store.workspace_lock(&record.request.source);
         assert!(busy.unwrap_err().is(Kind::LockBusy));
@@ -805,7 +850,8 @@ fn a_transfer_outlives_its_expired_reservation() {
         drop(writer);
         let error = receiver.join().unwrap().unwrap_err();
         assert!(error.message().starts_with("rsync receiver: "), "{error}");
-        worker.prepare(&next).unwrap();
+        // The lock lasts until every rsync process that shared it has exited.
+        wait_for("the workspace", || worker.prepare(&next).is_ok());
     });
 }
 
@@ -844,7 +890,12 @@ fn reservations_renew_while_synchronizing() {
         };
         let transport = Transport::new(config, None, search);
         let started = Instant::now();
-        let result = sync_workspace(&background(), &transport, &record, Duration::from_millis(1));
+        let result = block_on(sync_workspace(
+            &background(),
+            &transport,
+            &record,
+            Duration::from_millis(1),
+        ));
         assert!(started.elapsed() < Duration::from_secs(30));
         if mode == "renew" {
             result.unwrap();

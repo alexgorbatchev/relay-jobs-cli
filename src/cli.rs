@@ -9,7 +9,7 @@ mod settings;
 mod table;
 
 use crate::{
-    context::Context,
+    context::{self, Context},
     deps,
     error::{Error, Kind, Result},
     job::{
@@ -20,16 +20,17 @@ use crate::{
         sync::{Streams, sync_receive},
         worker::{self, Worker},
     },
-    paths,
+    paths, process,
 };
 use args::Parsed;
 use cli_command_kit::{Mode, clap::Command, render_help, write_completion, write_skill};
 pub use definition::{command, help_options};
-use output::Stream;
+pub use output::Stream;
 use settings::Settings;
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::{BufReader, Write},
+    os::unix::ffi::OsStrExt,
     path::PathBuf,
     sync::Arc,
 };
@@ -40,6 +41,9 @@ pub struct Session {
     out: Stream,
     err: Stream,
     settings: Option<Settings>,
+    /// This executable when the command started, which a replacement on disk
+    /// does not change.
+    executable: Option<PathBuf>,
 }
 
 impl Session {
@@ -56,24 +60,35 @@ impl Session {
 
     /// This executable, as services and reservations record it.
     fn executable(&self) -> Result<PathBuf> {
-        std::env::current_exe().map_err(|error| Error::system(&error).context("executable"))
+        self.executable
+            .clone()
+            .ok_or_else(|| Error::new("executable: cannot find this program"))
     }
 
     fn tools(&mut self) -> Result<deps::Tools> {
         let mut input = BufReader::new(std::io::stdin());
-        deps::ensure(&self.context, &mut input, &mut self.err)
+        let tools = deps::ensure(&self.context, &mut input, &mut self.err)?;
+        // Checks and installations ran with the limit this process was given.
+        process::raise_file_limit();
+        context::prepare_service()?;
+        Ok(tools)
     }
 }
 
 /// Runs the command line and returns the process's exit status.
 pub fn main(args: impl IntoIterator<Item = OsString>) -> i32 {
+    let executable = std::env::current_exe().ok().map(without_deletion_mark);
     let mut session = Session {
         context: Context::background(),
         out: Stream::output(),
         err: Stream::errors(),
         settings: None,
+        executable,
     };
-    if let Err(error) = cancel_on_signals(&session.context) {
+    let ready = context::start()
+        .and_then(|()| process::observe_children())
+        .and_then(|()| cancel_on_signals(&session.context));
+    if let Err(error) = ready {
         session.report(&error);
         return 1;
     }
@@ -88,12 +103,23 @@ fn cancel_on_signals(context: &Context) -> Result<()> {
         .map_err(|error| Error::system(&error))?;
     let context = context.clone();
     // The thread ends with the process: repeated signals stay harmless.
-    std::thread::spawn(move || {
-        for _ in signals.forever() {
-            context.cancel();
-        }
-    });
-    Ok(())
+    std::thread::Builder::new()
+        .spawn(move || {
+            for _ in signals.forever() {
+                context.cancel();
+            }
+        })
+        .map(drop)
+        .map_err(|error| Error::system(&error).context("start threads"))
+}
+
+/// The path of a program whose file was replaced while it was being started.
+fn without_deletion_mark(path: PathBuf) -> PathBuf {
+    let bytes = path.as_os_str().as_bytes();
+    match bytes.strip_suffix(b" (deleted)") {
+        Some(path) if cfg!(target_os = "linux") => OsStr::from_bytes(path).into(),
+        _ => path,
+    }
 }
 
 impl Session {
@@ -333,4 +359,21 @@ fn serve_coordinator(session: &mut Session, parsed: &Parsed) -> Result<()> {
     let result = coordinator::serve(&session.context, &settings.paths.socket, &coordinator);
     coordinator.close();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replaced_executable_keeps_its_path() {
+        let path = |text: &str| without_deletion_mark(text.into());
+        assert_eq!(path("/bin/relay-jobs"), PathBuf::from("/bin/relay-jobs"));
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                path("/bin/relay-jobs (deleted)"),
+                PathBuf::from("/bin/relay-jobs")
+            );
+        }
+    }
 }

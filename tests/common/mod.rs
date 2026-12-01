@@ -82,6 +82,8 @@ pub fn short_dir() -> TempDir {
 }
 
 pub fn write_tool(path: &Path, script: &str) {
+    // A child started meanwhile would hold the file open and keep it from running.
+    let _creating = relay_jobs::process::creating();
     fs::write(path, script).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
@@ -474,6 +476,11 @@ impl Cli {
 pub struct Service(Option<std::process::Child>);
 
 impl Service {
+    /// Takes charge of a service that was started another way.
+    pub fn started(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
     pub fn signal(&self, signal: &str) {
         let pid = self.0.as_ref().unwrap().id();
         signal_process(pid, signal);

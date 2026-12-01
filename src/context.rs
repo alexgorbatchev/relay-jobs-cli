@@ -7,29 +7,79 @@
 use crate::error::{Error, Result};
 use std::{
     future::Future,
-    sync::LazyLock,
+    sync::{Arc, Condvar, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::sync::CancellationToken;
 
-static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
+static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+
+/// Threads a service keeps ready, so running out of them later only delays work.
+const READY_THREADS: usize = 16;
+
+fn build() -> std::io::Result<Runtime> {
     Builder::new_multi_thread()
         .worker_threads(4)
         // Each request and each held lock occupies a thread while it waits.
-        .max_blocking_threads(4096)
+        .max_blocking_threads(512)
+        // A pool that has threads queues work when the system refuses another;
+        // an empty one could not.
+        .thread_keep_alive(Duration::from_secs(u64::from(u32::MAX)))
         .enable_all()
         .build()
-        .expect("the process can start its worker threads")
-});
+}
+
+/// Starts the runtime, reporting a system that cannot run it.
+pub fn start() -> Result<()> {
+    if RUNTIME.get().is_none() {
+        let runtime = build().map_err(|error| Error::system(&error).context("start threads"))?;
+        // Another caller may have started one meanwhile.
+        let _ = RUNTIME.set(runtime);
+    }
+    Ok(())
+}
 
 pub fn runtime() -> &'static Runtime {
-    &RUNTIME
+    RUNTIME.get_or_init(|| build().expect("the process can start its threads"))
 }
+
+/// Starts the threads a service relies on before it accepts work.
+pub fn prepare_service() -> Result<()> {
+    start()?;
+    let arrived = Arc::new((Mutex::new(0), Condvar::new()));
+    let reserve = || {
+        for _ in 0..READY_THREADS {
+            let arrived = arrived.clone();
+            runtime().spawn_blocking(move || {
+                // Waiting for each other makes every task need its own thread.
+                let (count, all) = &*arrived;
+                let mut count = count.lock().unwrap_or_else(PoisonError::into_inner);
+                *count += 1;
+                all.notify_all();
+                let _unused =
+                    all.wait_timeout_while(count, READY_DELAY, |count| *count < READY_THREADS);
+            });
+        }
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(reserve))
+        .map_err(|_| Error::new("start threads: resource temporarily unavailable").exhausted())
+}
+
+/// How long starting threads may take before the service goes on with fewer.
+const READY_DELAY: Duration = Duration::from_millis(200);
 
 /// Runs a future to completion from a blocking thread.
 pub fn block_on<F: Future>(future: F) -> F::Output {
-    RUNTIME.block_on(future)
+    runtime().block_on(future)
+}
+
+/// Runs blocking work from a task.
+pub async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    match runtime().spawn_blocking(work).await {
+        Ok(output) => output,
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -125,6 +175,14 @@ impl Context {
 mod tests {
     use super::*;
     use crate::error::Kind;
+
+    #[test]
+    fn services_have_threads_before_they_start() {
+        prepare_service().unwrap();
+        assert_eq!(block_on(blocking(|| 3)), 3);
+        let panicked = std::panic::catch_unwind(|| block_on(blocking(|| panic!("inside"))));
+        assert!(panicked.is_err());
+    }
 
     #[test]
     fn children_end_with_their_parent_and_keep_the_nearest_deadline() {

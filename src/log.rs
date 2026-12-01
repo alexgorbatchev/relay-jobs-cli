@@ -1,6 +1,6 @@
 //! Service diagnostics as `key=value` lines on standard error.
 
-use crate::{paths, timestamp::Timestamp};
+use crate::{cli::Stream, paths, timestamp::Timestamp};
 use std::io::Write;
 
 pub fn info(message: &str, fields: &[(&str, &str)]) {
@@ -19,7 +19,7 @@ fn write(level: &str, message: &str, fields: &[(&str, &str)]) {
     let time = (!cli_deps::is_agent_mode()).then(Timestamp::local);
     let line = line(time, level, message, fields);
     // Diagnostics have nowhere else to go when standard error is closed.
-    let _ = std::io::stderr().write_all(line.as_bytes());
+    let _ = Stream::errors().write_all(line.as_bytes());
 }
 
 fn line(time: Option<Timestamp>, level: &str, message: &str, fields: &[(&str, &str)]) -> String {

@@ -42,6 +42,12 @@ pub fn clean(path: &Path) -> PathBuf {
     out
 }
 
+/// Joins two paths and simplifies the result, so a path always has one spelling
+/// in receipts whatever the configuration wrote.
+pub fn join(base: &Path, rest: impl AsRef<Path>) -> PathBuf {
+    clean(&base.join(rest))
+}
+
 /// The working directory as the shell names it when `PWD` still refers to it.
 fn working_directory() -> Result<PathBuf> {
     if let Some(named) = env::var_os("PWD").map(PathBuf::from)
@@ -177,11 +183,7 @@ pub fn look_path(name: &OsStr, search: &OsStr) -> Result<PathBuf> {
         };
     }
     for directory in env::split_paths(search) {
-        let candidate = if directory.as_os_str().is_empty() {
-            Path::new(".").join(name)
-        } else {
-            directory.join(name)
-        };
+        let candidate = join(&directory, name);
         if executable(&candidate).is_ok() {
             if candidate.is_absolute() {
                 return Ok(candidate);
@@ -282,6 +284,12 @@ mod tests {
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
         let name = OsStr::new("tool");
         assert_eq!(look_path(name, dir.path().as_os_str()).unwrap(), tool);
+        let mut unclean = dir.path().join("x/..").into_os_string();
+        unclean.push("//");
+        assert_eq!(
+            look_path(name, &unclean).unwrap().as_os_str(),
+            tool.as_os_str()
+        );
         assert_eq!(look_path(tool.as_os_str(), OsStr::new("")).unwrap(), tool);
         assert_eq!(
             look_path(name, OsStr::new("/missing"))

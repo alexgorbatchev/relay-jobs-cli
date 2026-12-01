@@ -1,13 +1,14 @@
 //! Source synchronization into a reserved workspace.
 
 use super::{
-    model::{PREPARED, Record},
+    model::{OVERLOADED, PREPARED, Record},
     store::{Lock, Store},
     transport::{Transport, share_lock},
 };
 use crate::{
     context::{Context, block_on},
     error::{Error, Result},
+    process,
 };
 use hyper::Method;
 use std::{ffi::OsString, path::Path, process::Stdio, time::Duration};
@@ -17,46 +18,51 @@ pub const LEASE_REFRESH: Duration = Duration::from_secs(30);
 
 /// Synchronizes while keeping the worker's reservation alive. A reservation
 /// that cannot be renewed stops the transfer.
-pub fn sync_workspace(
+pub async fn sync_workspace(
     context: &Context,
     transport: &Transport,
     record: &Record,
     refresh: Duration,
 ) -> Result<()> {
-    let renew = |context: &Context| -> Result<()> {
-        let renewed: Record = transport
-            .call(context, Method::POST, "/jobs", Some(&record.request))
-            .map_err(|error| error.context("renew source-sync reservation"))?;
-        if renewed.state != PREPARED {
-            return Err(Error::new(format!(
-                "source-sync reservation is {}",
-                renewed.state
-            )));
+    renew(context, transport, record).await?;
+    let context = context.child();
+    let lease = async {
+        while context.run(tokio::time::sleep(refresh)).await.is_ok() {
+            if let Err(error) = renew(&context, transport, record).await {
+                if context.error().is_some() {
+                    return Ok(());
+                }
+                context.cancel();
+                return Err(error);
+            }
         }
         Ok(())
     };
-    renew(context)?;
-    let context = context.child();
-    std::thread::scope(|scope| {
-        let lease = scope.spawn(|| {
-            while context.sleep(refresh) {
-                if let Err(error) = renew(&context) {
-                    if context.error().is_some() {
-                        return Ok(());
-                    }
-                    context.cancel();
-                    return Err(error);
-                }
-            }
-            Ok(())
-        });
-        let synced = transport.sync(&context, record);
+    let transfer = async {
+        let synced = transport.sync(&context, record).await;
         context.cancel();
-        let lease = lease.join().unwrap_or_else(|panic| {
-            std::panic::resume_unwind(panic);
-        });
-        lease.and(synced)
-    })
+        synced
+    };
+    let (lease, synced) = tokio::join!(lease, transfer);
+    lease.and(synced)
+}
+
+async fn renew(context: &Context, transport: &Transport, record: &Record) -> Result<()> {
+    let renewed: Record = transport
+        .fetch(context, Method::POST, "/jobs", Some(&record.request))
+        .await
+        .map_err(|error| {
+            let overloaded = error.api_status() == Some(OVERLOADED);
+            let error = error.context("renew source-sync reservation");
+            if overloaded { error.exhausted() } else { error }
+        })?;
+    if renewed.state != PREPARED {
+        return Err(Error::new(format!(
+            "source-sync reservation is {}",
+            renewed.state
+        )));
+    }
+    Ok(())
 }
 
 /// Binds a transfer to its reserved workspace, holding a native lock even if
@@ -123,9 +129,8 @@ pub fn sync_receive(
         .stderr(streams.errors);
     share_lock(&mut command, &guard)?;
     block_on(async {
-        let mut child = command
-            .spawn()
-            .map_err(|error| receiver(Error::path("fork/exec", rsync, &error)))?;
+        let mut child = process::spawn(&mut command, rsync.as_os_str())
+            .map_err(|error| receiver(process::start_error(rsync.as_os_str(), &error)))?;
         let status = match context.run(child.wait()).await {
             Ok(status) => status,
             Err(_) => {

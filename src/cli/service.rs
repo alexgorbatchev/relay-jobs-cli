@@ -50,7 +50,7 @@ mod native {
     fn base(variable: Option<std::ffi::OsString>, home: &Path, fallback: &str) -> PathBuf {
         variable
             .filter(|value| !value.is_empty())
-            .map_or_else(|| home.join(fallback), PathBuf::from)
+            .map_or_else(|| paths::join(home, fallback), PathBuf::from)
     }
 
     fn text(path: &Path) -> String {
@@ -83,7 +83,7 @@ mod native {
             None => session.executable()?,
         };
         let data_home = base(env::var_os("XDG_DATA_HOME"), &home, ".local/share");
-        let target = data_home.join("relay-jobs/bin/relay-jobs");
+        let target = paths::join(&data_home, "relay-jobs/bin/relay-jobs");
         if text(&target).contains(|c: char| "'\"\\".contains(c) || c < ' ' || c == '\u{7f}') {
             return Err(Error::new(
                 "systemd executable paths cannot contain quotes, backslashes, or control characters; choose another XDG_DATA_HOME",
@@ -101,7 +101,7 @@ mod native {
             command.join(" "),
             unit_quote(&format!("PATH={}", search.to_string_lossy()))
         );
-        let unit_path = config_home.join("systemd/user").join(&name);
+        let unit_path = paths::join(&config_home, Path::new("systemd/user").join(&name));
         durable::write_file(&unit_path, unit.as_bytes(), 0o600)?;
         for args in [
             &["--user", "daemon-reload"][..],

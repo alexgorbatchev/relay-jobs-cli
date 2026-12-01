@@ -213,7 +213,7 @@ pub fn resolve_config_path(value: &str, config: &Path) -> Result<PathBuf> {
     }
     if let Some(rest) = value.strip_prefix("~/") {
         let rest = rest.trim_start_matches('/');
-        return Ok(paths::clean(&paths::home()?.join(rest)));
+        return Ok(paths::join(&paths::home()?, rest));
     }
     if value.starts_with('/') {
         return Ok(value.into());

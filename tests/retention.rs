@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use relay_jobs::{
-    context::Context,
+    context::{Context, block_on},
     duration::Span,
     error::Kind,
     job::{
@@ -511,7 +511,13 @@ fn a_refused_acknowledgment_keeps_the_result() {
     record.worker = "worker".into();
     record.submitted = true;
     coordinator.store.put(&record).unwrap();
-    coordinator.run(&background(), record.clone()).unwrap();
+    block_on(
+        coordinator
+            .coordinator
+            .clone()
+            .run(background(), record.clone()),
+    )
+    .unwrap();
     let finished = coordinator.store.get(record.id()).unwrap();
     assert_eq!(finished.state, "succeeded");
     assert!(finished.error.is_empty() && !finished.logs_collected);

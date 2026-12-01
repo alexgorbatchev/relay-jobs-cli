@@ -8,16 +8,17 @@ use super::{
     worker::Worker,
 };
 use crate::{
-    context::Context,
+    context::{Context, block_on, blocking, runtime},
     duration::Span,
     error::{Error, Kind, Result},
-    log,
+    log, paths,
     timestamp::Timestamp,
 };
 use std::{
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// What one cleanup pass removed, and why any of it failed.
@@ -63,6 +64,9 @@ impl Cleanup {
     }
 }
 
+/// One cleanup pass.
+pub type Cleaner = Arc<dyn Fn(&Context, Timestamp) -> Cleanup + Send + Sync>;
+
 /// Serves until the context ends, cleaning up at startup and then regularly.
 pub fn serve_maintained(
     context: &Context,
@@ -70,28 +74,28 @@ pub fn serve_maintained(
     interval: Span,
     handler: &Handler,
     start: impl FnOnce() -> Result<()>,
-    cleanup: impl Fn(&Context, Timestamp) -> Cleanup + Send + Sync,
+    cleanup: Cleaner,
 ) -> Result<()> {
     let context = context.child();
-    std::thread::scope(|scope| {
-        let result = serve(&context, socket, handler, || {
-            start()?;
-            scope.spawn(|| maintain(&context, interval, &cleanup));
-            Ok(())
-        });
-        // The cleanup thread ends with the service, whatever stopped it.
-        context.cancel();
-        result
-    })
+    let mut maintenance = None;
+    let result = serve(&context, socket, handler, || {
+        start()?;
+        maintenance = Some(runtime().spawn(maintain(context.clone(), interval, cleanup)));
+        Ok(())
+    });
+    // Maintenance ends with the service, whatever stopped it.
+    context.cancel();
+    if let Some(maintenance) = maintenance {
+        // A pass that panicked has been reported and concerns no job.
+        let _ = block_on(maintenance);
+    }
+    result
 }
 
-fn maintain(
-    context: &Context,
-    interval: Span,
-    cleanup: &(impl Fn(&Context, Timestamp) -> Cleanup + Sync),
-) {
+async fn maintain(context: Context, interval: Span, cleanup: Cleaner) {
     loop {
-        let result = cleanup(context, Timestamp::utc());
+        let (pass, pass_context) = (cleanup.clone(), context.clone());
+        let result = blocking(move || pass(&pass_context, Timestamp::utc())).await;
         if let Err(error) = result.outcome()
             && context.error().is_none()
         {
@@ -106,7 +110,8 @@ fn maintain(
                 ],
             );
         }
-        if !context.sleep(interval.to_std()) {
+        let pause = tokio::time::sleep(interval.to_std());
+        if context.run(pause).await.is_err() {
             return;
         }
     }
@@ -188,7 +193,7 @@ impl Worker {
     /// Removes idle workspaces this worker tracks. Anything else in the cache
     /// is left alone.
     pub fn clean_workspaces(&self, context: &Context, now: Timestamp) -> (usize, Result<()>) {
-        let root = self.cache.join("workspaces");
+        let root = paths::join(&self.cache, "workspaces");
         match fs::metadata(&root) {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => return (0, Ok(())),

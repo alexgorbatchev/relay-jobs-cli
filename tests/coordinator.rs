@@ -4,12 +4,12 @@ mod common;
 
 use common::*;
 use relay_jobs::{
-    context::Context,
+    context::{Context, block_on},
     duration::Span,
     error::Kind,
     job::{
         config::{Config, Retention},
-        coordinator::{self, eligible},
+        coordinator::{self, Seen, eligible},
         logs::MAX_LOG_BATCH,
         model::{Health, PROTOCOL, Record, Request, Spec, WorkerReceipt, new_id, workspace_key},
         rpc::Rpc,
@@ -608,15 +608,26 @@ fn unreadable_state_stops_recovery_and_submission() {
     coordinator.store.put(&record).unwrap();
     let job = coordinator.store.path(record.id(), "");
     mode(&job, 0o500);
-    assert!(coordinator.assign(&background(), &mut record).is_err());
-    assert!(coordinator.run(&background(), record.clone()).is_err());
+    assert!(
+        block_on(coordinator.assign(&background(), &mut record, &mut Seen::default())).is_err()
+    );
+    assert!(
+        block_on(
+            coordinator
+                .coordinator
+                .clone()
+                .run(background(), record.clone())
+        )
+        .is_err()
+    );
     mode(&job, 0o700);
     let ended = background();
     ended.cancel();
-    let error = coordinator.assign(&ended, &mut record).unwrap_err();
+    let error =
+        block_on(coordinator.assign(&ended, &mut record, &mut Seen::default())).unwrap_err();
     assert!(error.is(Kind::Canceled));
     // An ended monitor leaves the receipt as it was.
-    coordinator.run(&ended, record).unwrap();
+    block_on(coordinator.coordinator.clone().run(ended, record)).unwrap();
 }
 
 #[test]
@@ -804,10 +815,60 @@ fn scheduling_uses_the_configured_availability_budget() {
             request: source.request(&["true"]),
             ..Record::default()
         };
-        let (candidates, busy) = coordinator.candidates(&background(), &record).unwrap();
+        let (candidates, busy) =
+            block_on(coordinator.candidates(&background(), &record, &mut Seen::default())).unwrap();
         assert!(!busy);
         assert_eq!(candidates.len() == 1, available);
     }
+}
+
+#[test]
+fn waiting_jobs_share_the_answer_of_a_full_worker() {
+    let probes = Arc::new(AtomicUsize::new(0));
+    let busy = Arc::new(AtomicUsize::new(1));
+    let endpoint = Endpoint::new({
+        let (probes, busy) = (probes.clone(), busy.clone());
+        Arc::new(move |_| {
+            probes.fetch_add(1, Ordering::SeqCst);
+            Response::json(&Health {
+                protocol: PROTOCOL,
+                slots: 1,
+                busy: i64::try_from(busy.load(Ordering::SeqCst)).unwrap(),
+                ..Health::default()
+            })
+        })
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator(
+        &dir.path().join("state"),
+        vec![worker_config("worker", &endpoint.socket_text(), &[])],
+    );
+    let source = Source::new();
+    let record = Record {
+        request: source.request(&["true"]),
+        ..Record::default()
+    };
+    let mut seen = Seen::default();
+    let mut ask = || block_on(coordinator.candidates(&background(), &record, &mut seen)).unwrap();
+    // The first attempt also learns whether the tools are there.
+    let (candidates, full) = ask();
+    assert!(candidates.is_empty() && full);
+    let asked = probes.load(Ordering::SeqCst);
+    let began = Instant::now();
+    for _ in 0..500 {
+        let (candidates, full) = ask();
+        assert!(candidates.is_empty() && full);
+    }
+    let intervals = began.elapsed().as_millis() as usize / 25 + 2;
+    let shared = probes.load(Ordering::SeqCst) - asked;
+    assert!(
+        shared <= intervals,
+        "{shared} probes in {intervals} intervals"
+    );
+    // A free slot is noticed within an interval, and then offered to every job.
+    busy.store(0, Ordering::SeqCst);
+    wait_for("the free slot", || !ask().0.is_empty());
+    assert!(!ask().0.is_empty() && !ask().0.is_empty());
 }
 
 #[test]
@@ -851,7 +912,8 @@ fn candidates_rank_warm_then_idle_then_name() {
         request: source.request(&["true"]),
         ..Record::default()
     };
-    let (candidates, busy) = coordinator.candidates(&background(), &record).unwrap();
+    let (candidates, busy) =
+        block_on(coordinator.candidates(&background(), &record, &mut Seen::default())).unwrap();
     assert!(busy);
     let names: Vec<_> = candidates
         .iter()

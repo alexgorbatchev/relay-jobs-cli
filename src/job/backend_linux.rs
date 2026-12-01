@@ -93,8 +93,7 @@ fn start_and_wait(
         .stderr(stream(err)?)
         .process_group(0);
     block_on(async {
-        let mut child = command
-            .spawn()
+        let mut child = process::spawn(&mut command, &prepared.program)
             .map_err(|error| Error::path("fork/exec", Path::new(&prepared.program), &error))?;
         let group = child
             .id()

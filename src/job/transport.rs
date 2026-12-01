@@ -3,16 +3,17 @@
 use super::{
     config::WorkerConfig,
     diagnostic::{OMITTED, Tail},
-    model::{Health, PROTOCOL, Record, Request, WORKER_TIMEOUT},
+    model::{Health, POLL_INTERVAL, PROTOCOL, Record, Request, WORKER_TIMEOUT},
     rpc::Rpc,
     store::{Lock, Store},
     sync::sync_guard,
 };
 use crate::{
-    context::{Context, block_on},
-    error::{Error, Result},
+    context::{Context, block_on, blocking},
+    durable::TemporaryDirectory,
+    error::{Error, Kind, Result},
     json::Shaped,
-    process,
+    paths, process,
 };
 use hyper::Method;
 use rustix::io::FdFlags;
@@ -20,12 +21,12 @@ use serde::Serialize;
 use std::{
     ffi::{OsStr, OsString},
     os::fd::AsFd,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
+    sync::{Mutex as StdMutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
-use tempfile::TempDir;
-use tokio::sync::{Mutex, oneshot, watch};
+use tokio::sync::{Mutex, Semaphore, SemaphorePermit, oneshot, watch};
 
 pub struct Transport {
     pub config: WorkerConfig,
@@ -34,7 +35,37 @@ pub struct Transport {
     /// Where ssh, rsync and the programs they run are found.
     pub search: OsString,
     link: Mutex<Option<Link>>,
+    occupancy: StdMutex<Occupancy>,
+    probes: Semaphore,
 }
+
+/// What waiting jobs last learned about a worker's slots.
+#[derive(Default)]
+struct Occupancy {
+    full_until: Option<Instant>,
+    probing: bool,
+}
+
+/// The worker had no free slot a moment ago.
+#[derive(Debug)]
+pub struct Full;
+
+/// A waiting job's turn to ask a worker that was last found full.
+pub struct Probe<'a>(&'a Transport);
+
+impl Drop for Probe<'_> {
+    fn drop(&mut self) {
+        self.0.occupancy().probing = false;
+    }
+}
+
+/// How long a stopped tunnel may take to exit and close its diagnostics. A
+/// process ssh started may keep them open for as long as it lives.
+const STOP_LIMIT: Duration = Duration::from_secs(5);
+const DRAIN_LIMIT: Duration = Duration::from_secs(1);
+
+/// Simultaneous availability probes of one worker.
+const MAX_PROBES: usize = 64;
 
 struct Link {
     rpc: Rpc,
@@ -43,7 +74,7 @@ struct Link {
 
 /// A running ssh process that forwards a local socket to the worker's.
 struct Tunnel {
-    directory: TempDir,
+    directory: TemporaryDirectory,
     kill: oneshot::Sender<()>,
     /// The diagnostics, once the process has exited and closed them.
     finished: watch::Receiver<Option<String>>,
@@ -51,11 +82,11 @@ struct Tunnel {
 
 impl Tunnel {
     fn master(&self) -> PathBuf {
-        self.directory.path().join("ssh")
+        paths::join(self.directory.path(), "ssh")
     }
 
     fn socket(&self) -> PathBuf {
-        self.directory.path().join("api")
+        paths::join(self.directory.path(), "api")
     }
 
     async fn exited(&mut self) -> String {
@@ -69,7 +100,8 @@ impl Tunnel {
         // The process may have exited already.
         let _ = self.kill.send(());
         // Dropping the sender's side ends the wait even if its task failed.
-        let _ = self.finished.wait_for(Option::is_some).await;
+        let ended = self.finished.wait_for(Option::is_some);
+        let _ = tokio::time::timeout(STOP_LIMIT, ended).await;
     }
 }
 
@@ -80,38 +112,74 @@ impl Transport {
             timeout: timeout.unwrap_or(WORKER_TIMEOUT),
             search,
             link: Mutex::new(None),
+            occupancy: StdMutex::default(),
+            probes: Semaphore::new(MAX_PROBES),
         }
+    }
+
+    fn occupancy(&self) -> MutexGuard<'_, Occupancy> {
+        self.occupancy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records whether the worker had no free slot.
+    pub fn note_occupancy(&self, full: bool) {
+        self.occupancy().full_until = full.then(|| Instant::now() + POLL_INTERVAL);
+    }
+
+    /// Whether a waiting job may ask for a slot. Once the worker was found full,
+    /// one job asks per polling interval on behalf of all of them.
+    pub fn may_ask(&self) -> Result<Option<Probe<'_>>, Full> {
+        let mut occupancy = self.occupancy();
+        let Some(until) = occupancy.full_until else {
+            return Ok(None);
+        };
+        if occupancy.probing || Instant::now() < until {
+            return Err(Full);
+        }
+        occupancy.probing = true;
+        Ok(Some(Probe(self)))
+    }
+
+    /// Waits for a turn to probe, before any availability budget starts.
+    pub async fn probe_turn(&self) -> Option<SemaphorePermit<'_>> {
+        // The semaphore is never closed.
+        self.probes.acquire().await.ok()
     }
 
     /// Connects, or reuses a live connection. Without a deadline of its own the
     /// attempt is bounded by the availability budget.
     pub fn connect(&self, context: &Context) -> Result<Rpc> {
+        block_on(self.connected(context))
+    }
+
+    /// Connects from a task.
+    pub async fn connected(&self, context: &Context) -> Result<Rpc> {
         let bounded = match context.deadline() {
             Some(_) => context.child(),
             None => context.timeout(self.timeout),
         };
-        block_on(async {
-            let mut link = bounded.run(self.link.lock()).await?;
-            if let Some(live) = link.as_mut() {
-                let dead = live
-                    .tunnel
-                    .as_mut()
-                    .is_some_and(|tunnel| tunnel.finished.borrow().is_some());
-                if !dead {
-                    return Ok(live.rpc.clone());
-                }
-                *link = None;
+        let mut link = bounded.run(self.link.lock()).await?;
+        if let Some(live) = link.as_mut() {
+            let dead = live
+                .tunnel
+                .as_mut()
+                .is_some_and(|tunnel| tunnel.finished.borrow().is_some());
+            if !dead {
+                return Ok(live.rpc.clone());
             }
-            let opened = if self.config.host.is_empty() {
-                Link {
-                    rpc: Rpc::new(&self.config.socket),
-                    tunnel: None,
-                }
-            } else {
-                self.open_tunnel(&bounded).await?
-            };
-            Ok(link.insert(opened).rpc.clone())
-        })
+            *link = None;
+        }
+        let opened = if self.config.host.is_empty() {
+            Link {
+                rpc: Rpc::new(&self.config.socket),
+                tunnel: None,
+            }
+        } else {
+            self.open_tunnel(&bounded).await?
+        };
+        Ok(link.insert(opened).rpc.clone())
     }
 
     async fn open_tunnel(&self, context: &Context) -> Result<Link> {
@@ -119,10 +187,7 @@ impl Transport {
             .into_iter()
             .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()))
             .unwrap_or_else(|| "/tmp".into());
-        let directory = tempfile::Builder::new()
-            .prefix("rj-")
-            .tempdir_in(&base)
-            .map_err(|error| Error::new(error.to_string()))?;
+        let directory = TemporaryDirectory::create(Path::new(&base), "rj-")?;
         let (kill, killed) = oneshot::channel();
         let (finish, finished) = watch::channel(None);
         let mut tunnel = Tunnel {
@@ -130,7 +195,10 @@ impl Transport {
             kill,
             finished,
         };
-        let configuration = |error: Error| Error::api(422, format!("SSH configuration: {error}"));
+        let configuration = |error: Error| match error.kind() {
+            Kind::Exhausted => error,
+            _ => Error::api(422, format!("SSH configuration: {error}")),
+        };
         let mut command =
             process::command(OsStr::new("ssh"), &self.search).map_err(configuration)?;
         let remaining = context.deadline().map_or(self.timeout, |at| {
@@ -155,28 +223,41 @@ impl Transport {
             .env("LC_ALL", "C")
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .map_err(|error| configuration(process::start_error(&command, &error)))?;
+        let ssh = OsStr::new("ssh");
+        let mut child = process::spawn(&mut command, ssh)
+            .map_err(|error| configuration(process::start_error(ssh, &error)))?;
         let mut diagnostics = child.stderr.take();
         tokio::spawn(async move {
             let mut tail = Tail::default();
-            let drained = async {
-                if let Some(reader) = diagnostics.as_mut() {
-                    tail.drain(reader).await;
-                }
-            };
-            let exited = async {
+            {
+                let drained = async {
+                    if let Some(reader) = diagnostics.as_mut() {
+                        tail.drain(reader).await;
+                    }
+                };
+                let exited = async {
+                    tokio::select! {
+                        _ = child.wait() => {}
+                        _ = killed => {
+                            // It may have exited between the request and the kill.
+                            let _ = child.start_kill();
+                            let _ = child.wait().await;
+                        }
+                    }
+                };
+                tokio::pin!(drained, exited);
+                let mut complete = false;
                 tokio::select! {
-                    _ = child.wait() => {}
-                    _ = killed => {
-                        // It may have exited between the request and the kill.
-                        let _ = child.start_kill();
-                        let _ = child.wait().await;
+                    () = &mut exited => {}
+                    () = &mut drained => {
+                        complete = true;
+                        exited.await;
                     }
                 }
-            };
-            tokio::join!(drained, exited);
+                if !complete {
+                    let _ = tokio::time::timeout(DRAIN_LIMIT, drained).await;
+                }
+            }
             // Nobody waits for a connection whose transport is gone.
             let _ = finish.send(Some(tail.text()));
         });
@@ -208,14 +289,15 @@ impl Transport {
     }
 
     /// Probes the worker within this transport's availability budget.
-    pub fn health(&self, context: &Context, request: &Request) -> Result<Health> {
+    pub async fn health(&self, context: &Context, request: &Request) -> Result<Health> {
         self.health_within(context, request, self.timeout)
+            .await
             .map_err(|(_, error)| error)
     }
 
     /// Probes within a budget that covers connecting and the reply. A worker
     /// that speaks another protocol still reports what it said.
-    pub fn health_within(
+    pub async fn health_within(
         &self,
         context: &Context,
         request: &Request,
@@ -223,14 +305,13 @@ impl Transport {
     ) -> Result<Health, (Health, Error)> {
         let context = context.timeout(budget);
         let failed = |error| (Health::default(), error);
-        let rpc = self.connect(&context).map_err(failed)?;
-        let mut query = form_urlencoded::Serializer::new(String::new());
-        for tool in &request.spec.requires {
-            query.append_pair("requires", tool);
-        }
-        query.append_pair("source", &request.source);
-        let target = format!("/health?{}", query.finish());
-        let health: Health = rpc.unlimited().get(&context, &target).map_err(failed)?;
+        let rpc = self.connected(&context).await.map_err(failed)?;
+        let target = health_target(request);
+        let health: Health = rpc
+            .unlimited()
+            .fetch(&context, Method::GET, &target, None::<&()>)
+            .await
+            .map_err(failed)?;
         if health.protocol != PROTOCOL {
             let error = Error::api(422, "worker protocol mismatch");
             return Err((health, error));
@@ -245,16 +326,33 @@ impl Transport {
         target: &str,
         input: Option<&I>,
     ) -> Result<T> {
-        self.connect(context)?.call(context, method, target, input)
+        block_on(self.fetch(context, method, target, input))
+    }
+
+    /// Calls from a task.
+    pub async fn fetch<I: Serialize, T: Shaped>(
+        &self,
+        context: &Context,
+        method: Method,
+        target: &str,
+        input: Option<&I>,
+    ) -> Result<T> {
+        let rpc = self.connected(context).await?;
+        rpc.fetch(context, method, target, input).await
     }
 
     /// Posts without a request body and ignores the reply's content.
     pub fn post(&self, context: &Context, target: &str) -> Result<()> {
-        self.connect(context)?.post(context, target)
+        block_on(self.notify(context, target))
+    }
+
+    /// Posts from a task.
+    pub async fn notify(&self, context: &Context, target: &str) -> Result<()> {
+        self.connected(context).await?.notify(context, target).await
     }
 
     /// Copies the source checkout into the reserved workspace.
-    pub fn sync(&self, context: &Context, record: &Record) -> Result<()> {
+    pub async fn sync(&self, context: &Context, record: &Record) -> Result<()> {
         let mut args: Vec<OsString> = process::arguments([
             "-a",
             "--checksum",
@@ -269,7 +367,8 @@ impl Transport {
         let mut guard = None;
         if self.config.host.is_empty() {
             let store = Store::new(&record.sync_state);
-            guard = Some(sync_guard(&store, record.id())?.0);
+            let id = record.id().to_owned();
+            guard = Some(blocking(move || sync_guard(&store, &id)).await?.0);
         } else {
             let remote = [
                 record.sync_binary.as_str(),
@@ -283,11 +382,11 @@ impl Transport {
             ]
             .map(shell_quote);
             args.push(format!("--rsync-path={}", remote.join(" ")).into());
-            let master = block_on(async {
+            let master = {
                 let link = context.run(self.link.lock()).await?;
                 let tunnel = link.as_ref().and_then(|link| link.tunnel.as_ref());
-                Ok::<_, Error>(tunnel.map(Tunnel::master).unwrap_or_default())
-            })?;
+                tunnel.map(Tunnel::master).unwrap_or_default()
+            };
             args.push("-e".into());
             args.push(
                 format!(
@@ -307,7 +406,8 @@ impl Transport {
             &args,
             &self.search,
             guard.as_ref(),
-        )?;
+        )
+        .await?;
         // A successful rsync has waited for its own processes. After a failure
         // the lock lasts as long as any of them.
         if let Some(guard) = guard {
@@ -317,9 +417,25 @@ impl Transport {
     }
 }
 
+fn health_target(request: &Request) -> String {
+    let mut query = form_urlencoded::Serializer::new(String::new());
+    for tool in &request.spec.requires {
+        query.append_pair("requires", tool);
+    }
+    query.append_pair("source", &request.source);
+    format!("/health?{}", query.finish())
+}
+
+/// How rsync reports that the system refused it a process or descriptor.
+const PRESSURE: [&str; 3] = [
+    "Resource temporarily unavailable",
+    "Cannot allocate memory",
+    "Too many open files",
+];
+
 /// Runs a synchronization in its own process group, which is killed when the
 /// context ends. Its child keeps the guard locked even if this process dies.
-pub fn run_sync(
+pub async fn run_sync(
     context: &Context,
     program: &OsStr,
     args: &[OsString],
@@ -343,10 +459,9 @@ pub fn run_sync(
     };
     let mut command = start().map_err(|error| failed(error, ""))?;
     let mut tail = Tail::default();
-    let result = block_on(async {
-        let mut child = command
-            .spawn()
-            .map_err(|error| process::start_error(&command, &error))?;
+    let result = async {
+        let mut child = process::spawn(&mut command, program)
+            .map_err(|error| process::start_error(program, &error))?;
         let group = child
             .id()
             .and_then(|id| i32::try_from(id).ok())
@@ -378,8 +493,16 @@ pub fn run_sync(
             Ok(status) => Err(Error::exit(status)),
             Err(error) => Err(Error::system(&error)),
         }
-    });
-    result.map_err(|error| failed(error, &tail.text()))
+    }
+    .await;
+    let text = tail.text();
+    result.map_err(|error| {
+        let error = failed(error, &text);
+        if PRESSURE.iter().any(|sign| text.contains(sign)) {
+            return error.exhausted();
+        }
+        error
+    })
 }
 
 /// Lets a child inherit a held lock.
@@ -470,38 +593,50 @@ mod tests {
         let context = Context::background();
         let script =
             "i=0; while [ $i -lt 4000 ]; do printf 'diagnostic ' >&2; i=$((i+1)); done; exit 23";
-        let error = run_sync(
+        let error = block_on(run_sync(
             &context,
             OsStr::new("sh"),
             &process::arguments(["-c", script]),
             &search,
             None,
-        )
+        ))
         .unwrap_err();
         assert!(error.message().starts_with("sync failed: exit status 23: "));
         assert!(error.message().contains("omitted"));
         assert!(error.message().len() < super::super::diagnostic::MAX_BYTES + 200);
-        run_sync(&context, OsStr::new("true"), &[], &search, None).unwrap();
-        let missing = run_sync(
+        block_on(run_sync(&context, OsStr::new("true"), &[], &search, None)).unwrap();
+        let missing = block_on(run_sync(
             &context,
             OsStr::new("/missing/relay-jobs-rsync"),
             &[],
             &search,
             None,
-        );
+        ));
         assert!(missing.is_err());
         let ended = Context::background();
         ended.cancel();
-        assert!(run_sync(&ended, OsStr::new("true"), &[], &search, None).is_err());
+        assert!(block_on(run_sync(&ended, OsStr::new("true"), &[], &search, None)).is_err());
         let short = context.timeout(Duration::from_millis(50));
-        let killed = run_sync(
+        let killed = block_on(run_sync(
             &short,
             OsStr::new("sh"),
             &process::arguments(["-c", "sleep 30 & wait"]),
             &search,
             None,
-        )
+        ))
         .unwrap_err();
         assert_eq!(killed.message(), "sync failed: signal: killed: ");
+        let refused = block_on(run_sync(
+            &context,
+            OsStr::new("sh"),
+            &process::arguments([
+                "-c",
+                "echo 'rsync: fork: Resource temporarily unavailable (11)' >&2; exit 14",
+            ]),
+            &search,
+            None,
+        ))
+        .unwrap_err();
+        assert!(refused.is(Kind::Exhausted), "{refused}");
     }
 }

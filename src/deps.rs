@@ -46,6 +46,7 @@ fn managed_search(current: &OsStr) -> OsString {
     let Ok(directory) = managed_bin_dir(APP_NAME) else {
         return current.to_owned();
     };
+    let directory = paths::clean(&directory);
     if paths::create_directories(&directory, 0o755).is_err() {
         return current.to_owned();
     }

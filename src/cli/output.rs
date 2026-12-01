@@ -8,7 +8,11 @@ use crate::{
     json, paths,
     timestamp::Timestamp,
 };
-use rustix::{io::Errno, stdio};
+use rustix::{
+    event::{PollFd, PollFlags},
+    io::Errno,
+    stdio,
+};
 use serde::Serialize;
 use std::io::{self, Write};
 
@@ -24,6 +28,19 @@ pub struct Stream {
 enum Target {
     Output,
     Errors,
+}
+
+impl Target {
+    /// Waits until a full pipe or terminal takes more, or reports an error the
+    /// next write will see.
+    fn await_space(self) {
+        let stream = match self {
+            Self::Output => stdio::stdout(),
+            Self::Errors => stdio::stderr(),
+        };
+        let mut polled = [PollFd::new(&stream, PollFlags::OUT)];
+        let _ = rustix::event::poll(&mut polled, None);
+    }
 }
 
 impl Stream {
@@ -70,6 +87,12 @@ impl Write for Stream {
         match written {
             Ok(count) => Ok(count),
             Err(Errno::INTR) => Err(Errno::INTR.into()),
+            // Nonblocking streams are shared with whoever opened them, so wait
+            // here rather than change their mode.
+            Err(Errno::AGAIN) => {
+                self.target.await_space();
+                Err(Errno::INTR.into())
+            }
             Err(Errno::PIPE) => {
                 // A reader that went away ends the command the way it ends any
                 // other: by the signal, without a diagnostic.

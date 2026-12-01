@@ -31,6 +31,9 @@ pub const CANCELED_EXIT: i32 = 130;
 /// The exit code of an infrastructure failure.
 pub const INFRASTRUCTURE_EXIT: i32 = 125;
 
+/// The HTTP status of a service that lacks descriptors, processes or memory.
+pub const OVERLOADED: u16 = 503;
+
 pub const PROTOCOL: i64 = 1;
 pub const POLL_INTERVAL: Duration = Duration::from_millis(25);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -64,7 +67,7 @@ impl Role {
 
     /// The role's socket path inside a state directory.
     pub fn socket(self, state: &Path) -> PathBuf {
-        state.join(format!("{}.sock", self.name()))
+        paths::join(state, format!("{}.sock", self.name()))
     }
 }
 
@@ -77,18 +80,21 @@ pub fn default_paths(role: Role) -> Paths {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             // Without a home the path stays relative, as configured paths may.
-            .unwrap_or_else(|| paths::home().unwrap_or_default().join(fallback))
+            .unwrap_or_else(|| paths::join(&paths::home().unwrap_or_default(), fallback))
     };
     let name = match role {
         Role::Coordinator => "relay-jobs",
         Role::Worker => "relay-jobs-worker",
     };
-    let state = base(env::var_os("XDG_STATE_HOME"), ".local/state").join(name);
+    let state = paths::join(&base(env::var_os("XDG_STATE_HOME"), ".local/state"), name);
     Paths {
         socket: role.socket(&state),
         state,
-        cache: base(env::var_os("XDG_CACHE_HOME"), ".cache").join(name),
-        config: base(env::var_os("XDG_CONFIG_HOME"), ".config").join("relay-jobs/relay-jobs.toml"),
+        cache: paths::join(&base(env::var_os("XDG_CACHE_HOME"), ".cache"), name),
+        config: paths::join(
+            &base(env::var_os("XDG_CONFIG_HOME"), ".config"),
+            "relay-jobs/relay-jobs.toml",
+        ),
     }
 }
 

@@ -110,9 +110,7 @@ impl Worker {
         if self.local {
             return PathBuf::from(&request.source);
         }
-        self.cache
-            .join("workspaces")
-            .join(workspace_key(&request.source))
+        workspace_path(&self.cache, &request.source)
     }
 
     /// Reserves a slot and the source's workspace, or renews this ID's own
@@ -206,6 +204,13 @@ impl Worker {
         self.store.put(&record)?;
         let output = backend::start_execution(context, &self.binary, &self.store, id, &self.search);
         if let Err(error) = &output.result {
+            if error.is(Kind::Exhausted) {
+                // Nothing was launched, so the reservation still stands and the
+                // coordinator's next request starts it.
+                record.state = PREPARED.into();
+                self.store.put(&record)?;
+                return Err(error.clone());
+            }
             record.error = format!(
                 "execution submission uncertain: {error}: {}",
                 output.text().trim()
@@ -319,7 +324,7 @@ impl Worker {
                 health.busy += 1;
             }
         }
-        let workspace = self.cache.join("workspaces").join(workspace_key(source));
+        let workspace = workspace_path(&self.cache, source);
         health.warm = std::fs::metadata(workspace).is_ok();
         health.missing = requires
             .iter()
@@ -328,6 +333,11 @@ impl Worker {
             .collect();
         Ok(health)
     }
+}
+
+/// The directory a source's workspace lives in.
+fn workspace_path(cache: &Path, source: &str) -> PathBuf {
+    paths::join(cache, format!("workspaces/{}", workspace_key(source)))
 }
 
 fn require_id(id: &str) -> Result<()> {
@@ -403,6 +413,6 @@ pub fn serve(context: &Context, socket: &Path, worker: &Arc<Worker>) -> Result<(
         worker.retention.interval,
         &handler(worker),
         || Ok(()),
-        move |context, now| cleaner.cleanup(context, now),
+        Arc::new(move |context, now| cleaner.cleanup(context, now)),
     )
 }

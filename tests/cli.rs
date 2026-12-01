@@ -953,3 +953,330 @@ fn an_executing_supervisor_stops_its_command_when_signaled() {
         ("canceled", 130)
     );
 }
+
+/// A shell that applies limits before becoming the executable.
+fn limited(cli: &Cli, setup: &str, args: &[&str]) -> std::process::Command {
+    let plain = cli.command(args);
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(format!("{setup} \"$0\" \"$@\""))
+        .arg(BINARY)
+        .args(args)
+        .env_clear()
+        .envs(
+            plain
+                .get_envs()
+                .filter_map(|(key, value)| Some((key, value?))),
+        )
+        .current_dir(cli.home.path())
+        .stdin(Stdio::null());
+    command
+}
+
+/// A worker without a free slot that closes every connection, so each probe
+/// needs a new descriptor.
+fn full_worker(socket: &Path) {
+    use std::io::{Read, Write};
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            std::thread::spawn(move || {
+                // A probe that ended early needs no answer.
+                let _ = stream.read(&mut [0; 4096]);
+                let body = r#"{"protocol":1,"busy":1,"slots":1,"warm":false}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+}
+
+fn status_number(pid: u32, file: &str, field: &str) -> u64 {
+    let status = fs::read_to_string(format!("/proc/{pid}/{file}")).unwrap();
+    let line = status.lines().find(|line| line.starts_with(field)).unwrap();
+    line[field.len()..]
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+fn coordinator_config(cli: &Cli, socket: &str, host: &str) -> String {
+    let config = cli.path("c.toml");
+    fs::write(
+        &config,
+        format!(
+            "[coordinator]\nworker_timeout = \"20s\"\n[[workers]]\nname = \"w\"\n{host}socket = {socket:?}\n"
+        ),
+    )
+    .unwrap();
+    config.to_str().unwrap().to_owned()
+}
+
+#[test]
+fn services_raise_their_file_limit_and_children_keep_the_original() {
+    if cfg!(not(target_os = "linux")) {
+        return;
+    }
+    let mut cli = Cli::new();
+    let tools = cli.path("tools");
+    fs::create_dir(&tools).unwrap();
+    let seen = cli.path("seen");
+    write_tool(
+        &tools.join("ssh"),
+        &format!("#!/bin/sh\nulimit -Sn > '{}'\nexit 255\n", seen.display()),
+    );
+    cli.search = prepend(&tools, &cli.search);
+    let config = coordinator_config(&cli, "/missing", "host = \"builder\"\n");
+    let socket = cli.path("c.sock");
+    let socket_text = socket.to_str().unwrap();
+    let args = [
+        "coordinator",
+        "serve",
+        "--config",
+        &config,
+        "--socket",
+        socket_text,
+    ];
+    let child = limited(&cli, "ulimit -Sn 200; exec", &args)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let service = Service::started(child);
+    wait_for("the service", || connects(&socket));
+    let soft = status_number(pid, "limits", "Max open files");
+    assert!(soft > 200, "the soft limit is still {soft}");
+    cli.agent(&["worker", "list", "--socket", socket_text]);
+    assert_eq!(fs::read_to_string(&seen).unwrap(), "200\n");
+    assert!(service.stop().status.success());
+}
+
+#[test]
+fn waiting_jobs_cost_no_threads_and_survive_descriptor_shortage() {
+    if cfg!(not(target_os = "linux")) {
+        return;
+    }
+    let cli = Cli::new();
+    let worker = cli.path("w.sock");
+    full_worker(&worker);
+    let config = coordinator_config(&cli, worker.to_str().unwrap(), "");
+    let socket = cli.path("c.sock");
+    let state = cli.path("cs");
+    let args = [
+        "coordinator",
+        "serve",
+        "--config",
+        &config,
+        "--socket",
+        socket.to_str().unwrap(),
+        "--state",
+        state.to_str().unwrap(),
+    ];
+    // Both limits are low, so descriptors really run out.
+    let child = limited(&cli, "ulimit -n 60; exec", &args)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let service = Service::started(child);
+    wait_for("the service", || connects(&socket));
+    let rpc = Rpc::new(&socket).limited(PATIENCE);
+    let store = Store::new(&state);
+    let source = Source::new();
+    let mut ids = Vec::new();
+    for _ in 0..80 {
+        let request = source.request(&["true"]);
+        let _: Record = rpc
+            .call(&background(), hyper::Method::POST, "/jobs", Some(&request))
+            .unwrap();
+        ids.push(request.id);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let threads = status_number(pid, "status", "Threads:");
+    assert!(threads < 60, "{threads} threads for 80 waiting jobs");
+    let clients: Vec<_> = (0..120)
+        .filter_map(|_| std::os::unix::net::UnixStream::connect(&socket).ok())
+        .collect();
+    std::thread::sleep(Duration::from_secs(2));
+    drop(clients);
+    std::thread::sleep(Duration::from_secs(1));
+    let queued = || {
+        ids.iter()
+            .filter(|id| store.get(id).is_ok_and(|record| record.state == "queued"))
+            .count()
+    };
+    assert_eq!(queued(), ids.len());
+    // Every monitor is still there: each notices that the worker is gone.
+    fs::remove_file(&worker).unwrap();
+    wait_for("every job to notice", || queued() == 0);
+    assert!(service.stop().status.success());
+}
+
+#[test]
+fn nonblocking_output_waits_for_its_reader() {
+    use std::io::Read;
+    let worker = test_worker(1);
+    let source = Source::new();
+    let request = source.request(&["true"]);
+    let mut record = worker.prepare(&request).unwrap();
+    let data = vec![b'x'; 4 << 20];
+    fs::write(worker.store.path(&request.id, "stdout"), &data).unwrap();
+    record.state = "succeeded".into();
+    record.exit_code = 0;
+    worker.store.put(&record).unwrap();
+    let endpoint = Endpoint::worker(&worker);
+    let socket = endpoint.socket_text();
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    rustix::io::ioctl_fionbio(&writer, true).unwrap();
+    let cli = Cli::new();
+    let mut child = cli
+        .command(&["--socket", &socket, "job", "logs", &request.id])
+        .stdout(writer)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let mut copy = Vec::new();
+    reader.read_to_end(&mut copy).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(copy == data, "read {} bytes", copy.len());
+}
+
+#[test]
+fn a_replaced_executable_is_recorded_by_its_path() {
+    if cfg!(not(target_os = "linux")) {
+        return;
+    }
+    let mut cli = Cli::new();
+    let (started, ready) = (cli.path("started"), cli.path("ready"));
+    with_rsync(
+        &mut cli,
+        &format!(
+            ": > '{}'; while [ ! -e '{}' ]; do /bin/sleep 0.02; done; echo 'rsync version 3.5.1'",
+            started.display(),
+            ready.display()
+        ),
+    );
+    let program = cli.path("relay-jobs");
+    fs::copy(BINARY, &program).unwrap();
+    let socket = cli.path("w.sock");
+    let plain = cli.command(&[]);
+    let mut command = std::process::Command::new(&program);
+    command
+        .args(["worker", "serve", "--socket", socket.to_str().unwrap()])
+        .env_clear()
+        .envs(
+            plain
+                .get_envs()
+                .filter_map(|(key, value)| Some((key, value?))),
+        )
+        .current_dir(cli.home.path());
+    let mut started_child = command.spawn();
+    while started_child
+        .as_ref()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::ExecutableFileBusy)
+    {
+        // A child started elsewhere still holds the copy open.
+        std::thread::sleep(Duration::from_millis(10));
+        started_child = command.spawn();
+    }
+    let child = started_child.unwrap();
+    wait_for("the check", || started.exists());
+    fs::remove_file(&program).unwrap();
+    fs::write(&ready, "").unwrap();
+    wait_for("the service", || connects(&socket));
+    let source = Source::new();
+    let record: Record = Rpc::new(&socket)
+        .call(
+            &background(),
+            hyper::Method::POST,
+            "/jobs",
+            Some(&source.request(&["true"])),
+        )
+        .unwrap();
+    assert_eq!(record.sync_binary, program.to_str().unwrap());
+    signal_process(child.id(), "TERM");
+    assert_eq!(code(&child.wait_with_output().unwrap()), 0);
+}
+
+#[test]
+fn children_are_observed_when_the_parent_ignored_them() {
+    if cfg!(not(target_os = "linux")) {
+        return;
+    }
+    let worker = test_worker(1);
+    let source = Source::new();
+    let request = source.request(&["sh", "-c", "grep SigIgn /proc/self/status; exit 4"]);
+    let mut record = worker.prepare(&request).unwrap();
+    record.state = "starting".into();
+    worker.store.put(&record).unwrap();
+    let cli = Cli::new();
+    let state = worker.store.dir.to_str().unwrap();
+    let args = ["execution", "run", "--state", state, "--id", &request.id];
+    let output = limited(&cli, "exec env --ignore-signal=CHLD,USR1", &args)
+        .output()
+        .unwrap();
+    assert_run(&output, 0, "", "");
+    let finished = worker.store.get(&request.id).unwrap();
+    assert_eq!((finished.exit_code, finished.error.as_str()), (4, ""));
+    // The command itself starts with nothing ignored.
+    let ignored = fs::read_to_string(worker.store.path(&request.id, "stdout")).unwrap();
+    assert_eq!(ignored, "SigIgn:\t0000000000000000\n");
+}
+
+#[test]
+fn configured_paths_have_one_spelling() {
+    let cli = Cli::new();
+    let home = cli.home.path().display().to_string();
+    let config = cli.path("c.toml");
+    fs::write(
+        &config,
+        format!("[paths]\ncache = \"{home}/x/./a/../cache//\"\nstate = \"{home}//st/./\"\n"),
+    )
+    .unwrap();
+    let socket = cli.path("w.sock");
+    let service = cli.serve(
+        &socket,
+        &[
+            "worker",
+            "serve",
+            "--config",
+            config.to_str().unwrap(),
+            "--socket",
+            socket.to_str().unwrap(),
+        ],
+    );
+    let source = Source::new();
+    let record: Record = Rpc::new(&socket)
+        .call(
+            &background(),
+            hyper::Method::POST,
+            "/jobs",
+            Some(&source.request(&["true"])),
+        )
+        .unwrap();
+    assert!(
+        record
+            .workspace
+            .starts_with(&format!("{home}/x/cache/workspaces/")),
+        "{}",
+        record.workspace
+    );
+    service.stop();
+    let help = cli
+        .command(&["worker", "serve", "--help"])
+        .env("AGENT", "1")
+        .env("XDG_STATE_HOME", format!("{home}/a/../b//"))
+        .output()
+        .unwrap();
+    assert!(
+        out(&help).contains("\"~/b/relay-jobs-worker\""),
+        "{}",
+        out(&help)
+    );
+}

@@ -4,16 +4,16 @@ use super::model::{Record, valid_id, workspace_key};
 use crate::{
     durable,
     error::{Error, Kind, Result},
-    json,
+    json, paths,
     timestamp::Timestamp,
 };
 use rustix::fs::FlockOperation;
 use std::{
-    cell::Cell,
     fs::{self, File, OpenOptions},
     io,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 /// A lock held until it is dropped, or, once shared, until every process that
@@ -21,7 +21,7 @@ use std::{
 #[derive(Debug)]
 pub struct Lock {
     file: File,
-    shared: Cell<bool>,
+    shared: AtomicBool,
 }
 
 impl Lock {
@@ -51,20 +51,20 @@ impl Lock {
             .map_err(|error| Error::system(&io::Error::from(error)))?;
         Ok(Self {
             file,
-            shared: Cell::new(false),
+            shared: AtomicBool::new(false),
         })
     }
 
     /// The descriptor a child is about to inherit.
     pub fn share(&self) -> io::Result<File> {
-        self.shared.set(true);
+        self.shared.store(true, Ordering::Relaxed);
         self.file.try_clone()
     }
 
     /// Ends the lock although a child has held it: the child is known to have
     /// finished with it.
     pub fn release(self) {
-        self.shared.set(false);
+        self.shared.store(false, Ordering::Relaxed);
     }
 }
 
@@ -72,7 +72,7 @@ impl Drop for Lock {
     fn drop(&mut self) {
         // Unlocking instead of only closing keeps an unrelated child that is
         // just being started from extending the lock by its copy.
-        if !self.shared.get() {
+        if !self.shared.load(Ordering::Relaxed) {
             let _ = rustix::fs::flock(&self.file, FlockOperation::Unlock);
         }
     }
@@ -89,19 +89,16 @@ impl Store {
     }
 
     pub fn path(&self, id: &str, name: &str) -> PathBuf {
-        let job = self.dir.join("jobs").join(id);
-        if name.is_empty() { job } else { job.join(name) }
+        paths::join(&self.dir, Path::new("jobs").join(id).join(name))
     }
 
     /// Guards a source checkout's workspace against a second reservation,
     /// receiver or execution.
     pub fn workspace_lock(&self, source: &str) -> Result<Lock> {
-        Lock::try_acquire(
-            &self
-                .dir
-                .join("workspaces")
-                .join(format!("{}.lock", workspace_key(source))),
-        )
+        Lock::try_acquire(&paths::join(
+            &self.dir,
+            format!("workspaces/{}.lock", workspace_key(source)),
+        ))
     }
 
     /// Guards one job's receipt.
@@ -133,7 +130,7 @@ impl Store {
     /// Every receipt, in ID order. A job directory without a receipt is an
     /// unfinished submission unless its execution marker shows that it ran.
     pub fn list(&self) -> Result<Vec<Record>> {
-        let jobs = self.dir.join("jobs");
+        let jobs = paths::join(&self.dir, "jobs");
         let entries = match fs::read_dir(&jobs) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),

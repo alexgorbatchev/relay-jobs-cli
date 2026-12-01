@@ -2,9 +2,10 @@
 
 use super::model::CONNECT_TIMEOUT;
 use crate::{
-    context::{Context, block_on, runtime},
-    error::{Error, Kind, Result, reason},
+    context::{Context, block_on},
+    error::{Error, Kind, Result, exhausted, reason},
     json::{self, Shaped},
+    process,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -95,16 +96,33 @@ impl Rpc {
     }
 
     pub fn get<T: Shaped>(&self, context: &Context, target: &str) -> Result<T> {
-        self.call(context, Method::GET, target, None::<&()>)
+        block_on(self.fetch(context, Method::GET, target, None::<&()>))
     }
 
     /// Posts without a request body and ignores the reply's content.
     pub fn post(&self, context: &Context, target: &str) -> Result<()> {
-        self.exchange(context, Method::POST, target, String::new())
-            .map(drop)
+        block_on(self.notify(context, target))
     }
 
     pub fn call<I: Serialize, T: Shaped>(
+        &self,
+        context: &Context,
+        method: Method,
+        target: &str,
+        input: Option<&I>,
+    ) -> Result<T> {
+        block_on(self.fetch(context, method, target, input))
+    }
+
+    /// Posts from a task, ignoring the reply's content.
+    pub async fn notify(&self, context: &Context, target: &str) -> Result<()> {
+        self.exchange(context, Method::POST, target, String::new())
+            .await
+            .map(drop)
+    }
+
+    /// Calls from a task.
+    pub async fn fetch<I: Serialize, T: Shaped>(
         &self,
         context: &Context,
         method: Method,
@@ -115,12 +133,12 @@ impl Rpc {
             Some(input) => json::encode(input)?,
             None => String::new(),
         };
-        let data = self.exchange(context, method, target, body)?;
+        let data = self.exchange(context, method, target, body).await?;
         json::decode_reply(&data).map_err(Error::new)
     }
 
     /// Reads a whole successful reply, or the error a failed one carries.
-    fn exchange(
+    async fn exchange(
         &self,
         context: &Context,
         method: Method,
@@ -144,7 +162,7 @@ impl Rpc {
             let message = String::from_utf8_lossy(data.trim_ascii()).into_owned();
             Err(Error::api(status.as_u16(), message))
         };
-        self.send(context, method, target, body, read)
+        self.send(context, method, target, body, read).await
     }
 
     /// Copies one chunk of a log to a writer; reports how much was written even
@@ -159,7 +177,7 @@ impl Rpc {
     ) -> (u64, Result<()>) {
         let target = format!("/jobs/{id}/log?stream={stream}&offset={offset}");
         let mut written = 0;
-        let result = self.send(
+        let result = block_on(self.send(
             context,
             Method::GET,
             &target,
@@ -175,7 +193,7 @@ impl Rpc {
                 }
                 Ok(())
             },
-        );
+        ));
         (written, result)
     }
 
@@ -194,7 +212,7 @@ impl Rpc {
         }))
     }
 
-    fn send<T, F>(
+    async fn send<T, F>(
         &self,
         context: &Context,
         method: Method,
@@ -205,10 +223,11 @@ impl Rpc {
     where
         F: AsyncFnOnce(StatusCode, Incoming) -> Result<T>,
     {
-        block_on(self.bounded(context, &method.clone(), target, async {
+        self.bounded(context, &method.clone(), target, async {
             let reply = self.request(method, target, body).await?;
             read(reply.status(), reply.into_body()).await
-        }))
+        })
+        .await
     }
 
     /// Applies the context and this client's own limit to a whole exchange.
@@ -262,8 +281,6 @@ impl Rpc {
             .uri(uri)
             .body(Full::new(Bytes::from(body)))
             .map_err(|error| named(Error::new(error.to_string())))?;
-        // The connection task must outlive this call when it is kept for reuse.
-        let _runtime = runtime().enter();
         self.client
             .request(request)
             .await
@@ -275,7 +292,14 @@ impl Rpc {
         let system = sources(error).find_map(|source| source.downcast_ref::<io::Error>());
         if error.is_connect() {
             let why = system.map_or_else(|| error.to_string(), connect_reason);
-            return Error::of(Kind::Dial, format!("dial unix {socket}: connect: {why}"));
+            // A full backlog also reports that it would block.
+            let kind = match system {
+                Some(error) if exhausted(error) || error.kind() == io::ErrorKind::WouldBlock => {
+                    Kind::Exhausted
+                }
+                _ => Kind::Dial,
+            };
+            return Error::of(kind, format!("dial unix {socket}: connect: {why}"));
         }
         if let Some(system) = system {
             return Error::new(format!("read unix @->{socket}: read: {}", reason(system)));
@@ -359,7 +383,12 @@ impl tower_service::Service<Uri> for Connector {
         let socket = self.0.clone();
         Box::pin(async move {
             let path: &Path = &socket;
-            Ok(Stream(TokioIo::new(UnixStream::connect(path).await?)))
+            let mut connecting = std::pin::pin!(UnixStream::connect(path));
+            let stream = std::future::poll_fn(|context| {
+                let _creating = process::creating();
+                connecting.as_mut().poll(context)
+            });
+            Ok(Stream(TokioIo::new(stream.await?)))
         })
     }
 }
