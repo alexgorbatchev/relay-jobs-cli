@@ -433,9 +433,12 @@ mod tests {
     fn files_without_an_interpreter_do_not_run() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("script");
-        std::fs::write(&script, "echo ran\n").unwrap();
-        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-        std::fs::set_permissions(&script, mode).unwrap();
+        // Another process writes it: a child this one starts meanwhile would
+        // hold the file open and make it busy.
+        let write = "echo 'echo ran' > \"$1\" && chmod 755 \"$1\"";
+        let mut writer = Command::new("sh");
+        let written = writer.args(["-c", write, "sh"]).arg(&script).status();
+        assert!(written.unwrap().success());
         let name = script.to_str().unwrap();
         let context = Context::background();
         let refused = output(&context, name, &[""; 0], OsStr::new(""), Capture::Stdout);

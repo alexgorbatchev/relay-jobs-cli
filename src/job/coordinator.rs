@@ -403,6 +403,8 @@ impl Coordinator {
     }
 
     async fn assign_local(self: &Arc<Self>, context: &Context, record: &mut Record) -> Result<()> {
+        // Probes that were interrupted say nothing about the workers.
+        context.check()?;
         let (local, request) = (self.local.clone(), record.request.clone());
         let prepared = match blocking(move || local.prepare(&request)).await {
             Ok(prepared) => prepared,
@@ -502,12 +504,13 @@ impl Coordinator {
         Ok(record)
     }
 
-    /// Keeps trying to cancel after the request that asked for it.
+    /// Keeps trying to cancel after the request that asked for it, or to save
+    /// the end a job had already reached.
     fn launch_canceling(self: &Arc<Self>, mut record: Record) {
         if !record.terminal() {
             record.state = CANCELING.into();
-            self.launch(&Context::background(), record);
         }
+        self.launch(&Context::background(), record);
     }
 
     /// Cancels on the assigned worker and collects the output it left.

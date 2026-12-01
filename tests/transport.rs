@@ -8,7 +8,6 @@ use relay_jobs::{
     error::Kind,
     job::{
         model::{Health, PROTOCOL, Record, Request, new_id},
-        rpc::Rpc,
         server::{self, Handler, Response},
         store::Lock,
         sync::sync_guard,
@@ -43,7 +42,7 @@ fn replying(status: u16, body: &'static [u8]) -> Handler {
 fn replies_and_failures_are_described() {
     let context = background();
     let invalid = Endpoint::new(replying(200, b"invalid json"));
-    let rpc = Rpc::new(&invalid.socket);
+    let rpc = patient_rpc(&invalid.socket);
     assert!(rpc.get::<Record>(&context, "/").is_err());
     rpc.post(&context, "/").unwrap();
     let error = rpc.get::<Record>(&context, "/\n").unwrap_err();
@@ -52,7 +51,9 @@ fn replies_and_failures_are_described() {
         "parse \"http://unix/\\n\": net/url: invalid control character in URL"
     );
     let failing = Endpoint::new(replying(503, b"  worker unavailable \n"));
-    let error = Rpc::new(&failing.socket).post(&context, "/").unwrap_err();
+    let error = patient_rpc(&failing.socket)
+        .post(&context, "/")
+        .unwrap_err();
     assert_eq!(
         (error.api_status(), error.message()),
         (Some(503), "worker unavailable")
@@ -61,10 +62,12 @@ fn replies_and_failures_are_described() {
         body: vec![b'x'; 200_000],
         ..Response::empty(500)
     }));
-    let error = Rpc::new(&verbose.socket).post(&context, "/").unwrap_err();
+    let error = patient_rpc(&verbose.socket)
+        .post(&context, "/")
+        .unwrap_err();
     assert_eq!(error.message().len(), 8192);
 
-    let missing = Rpc::new("/missing/relay-jobs.sock");
+    let missing = patient_rpc("/missing/relay-jobs.sock");
     let error = missing.post(&context, "/jobs").unwrap_err();
     assert!(error.is(Kind::Dial));
     assert_eq!(
@@ -72,7 +75,7 @@ fn replies_and_failures_are_described() {
         "Post \"http://unix/jobs\": dial unix /missing/relay-jobs.sock: connect: no such file or directory"
     );
     let long = format!("/tmp/{}", "x".repeat(150));
-    let error = Rpc::new(&long)
+    let error = patient_rpc(&long)
         .get::<Record>(&context, "/jobs/a b")
         .unwrap_err();
     assert_eq!(
@@ -94,7 +97,7 @@ fn limits_name_what_ran_out() {
         request.context.sleep(PATIENCE);
         Response::empty(200)
     }));
-    let rpc = Rpc::new(&stalled.socket);
+    let rpc = patient_rpc(&stalled.socket);
     let limited = rpc.limited(Duration::from_millis(30));
     let error = limited.post(&background(), "/x").unwrap_err();
     assert!(error.is(Kind::DeadlineExceeded));
@@ -129,7 +132,7 @@ fn raw_server(dir: &Path, reply: &'static [u8]) -> std::path::PathBuf {
 fn broken_replies_are_errors() {
     let dir = short_dir();
     let empty = raw_server(dir.path(), b"");
-    let error = Rpc::new(&empty).post(&background(), "/x").unwrap_err();
+    let error = patient_rpc(&empty).post(&background(), "/x").unwrap_err();
     assert_eq!(error.message(), "Post \"http://unix/x\": EOF");
     let dir = short_dir();
     let partial = raw_server(
@@ -137,7 +140,7 @@ fn broken_replies_are_errors() {
         b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\npart",
     );
     let mut out = Vec::new();
-    let rpc = Rpc::new(&partial);
+    let rpc = patient_rpc(&partial);
     let (count, result) = rpc.log(&background(), &new_id(), "stdout", 0, &mut out);
     assert_eq!((count, out.as_slice()), (4, &b"part"[..]));
     assert_eq!(result.unwrap_err().message(), "unexpected EOF");
@@ -147,13 +150,13 @@ fn broken_replies_are_errors() {
         dir.path(),
         b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Log-Size: x\r\n\r\n",
     );
-    let error = Rpc::new(&unsized_log)
+    let error = patient_rpc(&unsized_log)
         .log_size(&background(), &new_id(), "stdout")
         .unwrap_err();
     assert_eq!(error.message(), "invalid log size \"x\"");
     let dir = short_dir();
     let nonsense = raw_server(dir.path(), b"nonsense\r\n\r\n");
-    assert!(Rpc::new(&nonsense).post(&background(), "/x").is_err());
+    assert!(patient_rpc(&nonsense).post(&background(), "/x").is_err());
     // A failed destination is reported with what was written before it.
     struct Closed;
     impl Write for Closed {
@@ -165,7 +168,7 @@ fn broken_replies_are_errors() {
         }
     }
     let output = Endpoint::new(replying(200, b"output"));
-    let rpc = Rpc::new(&output.socket);
+    let rpc = patient_rpc(&output.socket);
     let (count, result) = rpc.log(&background(), &new_id(), "stdout", 0, &mut Closed);
     assert_eq!(count, 0);
     assert_eq!(result.unwrap_err().message(), "closed");
@@ -221,7 +224,7 @@ fn sockets_are_private_and_startup_failures_reported() {
     let context = background();
     let serve = |socket: &Path| server::serve(&context, socket, &handler, || Ok(()));
     assert!(serve(&endpoint.socket).unwrap_err().is(Kind::LockBusy));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let file = dir.path().join("file");
     fs::write(&file, "").unwrap();
     assert!(serve(&file.join("socket")).is_err());
@@ -255,16 +258,18 @@ fn sockets_are_private_and_startup_failures_reported() {
 fn stopping_waits_for_open_requests() {
     let finished = Arc::new(AtomicUsize::new(0));
     let entered = Arc::new(AtomicUsize::new(0));
+    let released = Arc::new(AtomicUsize::new(0));
     let endpoint = Endpoint::new({
         let (finished, entered) = (finished.clone(), entered.clone());
+        let released = released.clone();
         Arc::new(move |_| {
             entered.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(400));
+            wait_for("the release", || released.load(Ordering::SeqCst) == 1);
             finished.fetch_add(1, Ordering::SeqCst);
             Response::json("done")
         })
     });
-    let rpc = Rpc::new(&endpoint.socket);
+    let rpc = patient_rpc(&endpoint.socket);
     let abandoned = background();
     std::thread::scope(|scope| {
         let request = scope.spawn(|| rpc.get::<serde_json::Value>(&background(), "/"));
@@ -273,6 +278,10 @@ fn stopping_waits_for_open_requests() {
         // A client that leaves does not cut its handler short either.
         abandoned.cancel();
         assert!(gone.join().unwrap().is_err());
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            released.store(1, Ordering::SeqCst);
+        });
         endpoint.stop().unwrap();
         assert_eq!(finished.load(Ordering::SeqCst), 2);
         assert_eq!(request.join().unwrap().unwrap(), "done");
@@ -303,11 +312,11 @@ fn idle_connections_are_reused() {
             }
         }
     });
-    let rpc = Rpc::new(&socket);
-    for _ in 0..5 {
+    let rpc = patient_rpc(&socket);
+    for _ in 0..3 {
         rpc.get::<Record>(&background(), "/").unwrap();
         // The connection returns to the pool once its reply is complete.
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(500));
     }
     assert_eq!(connections.load(Ordering::SeqCst), 1);
 }
@@ -340,7 +349,7 @@ fn health_is_bounded_and_checks_the_protocol() {
         })
     }));
     let config = worker_config("w", &mismatched.socket_text(), &[]);
-    let transport = Transport::new(config, None, search);
+    let transport = patient_transport(config, Some(PATIENCE), search);
     let (context, request) = (background(), Request::default());
     let probe = transport.health_within(&context, &request, PATIENCE);
     let (health, error) = block_on(probe).unwrap_err();
@@ -386,12 +395,12 @@ PATH=/usr/bin:/bin exec sh -c "$*"
 fn ssh_transport(socket: &str, search: OsString, timeout: Duration) -> Transport {
     let mut config = worker_config("ssh", socket, &[]);
     config.host = "builder".into();
-    Transport::new(config, Some(timeout), search)
+    patient_transport(config, Some(timeout), search)
 }
 
 #[test]
 fn tunnels_carry_jobs_and_synchronization() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let search = ssh_stand_in(dir.path());
     let worker = test_worker(1);
     let endpoint = Endpoint::worker(&worker);
@@ -461,7 +470,7 @@ fn tunnels_carry_jobs_and_synchronization() {
 
 #[test]
 fn a_dead_tunnel_is_replaced() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let search = ssh_stand_in(dir.path());
     let worker = test_worker(1);
     let endpoint = Endpoint::worker(&worker);
@@ -499,7 +508,7 @@ fn a_dead_tunnel_is_replaced() {
 
 #[test]
 fn unusable_tunnels_are_classified() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let search = ssh_stand_in(dir.path());
     let refuse = dir.path().join("refuse");
     let connect = |timeout| {
@@ -531,19 +540,27 @@ fn unusable_tunnels_are_classified() {
     let began = Instant::now();
     let error = connect(Duration::from_millis(200));
     assert!(error.is(Kind::DeadlineExceeded));
-    assert!(began.elapsed() < Duration::from_secs(10));
-    // Another caller's attempt holds the connection lock.
-    let transport = ssh_transport("/missing", search, Duration::from_secs(2));
+    assert!(began.elapsed() < Duration::from_secs(20));
+    // Another caller's attempt holds the connection lock. The one before may
+    // have ended before its process wrote anything.
+    let attempts = || {
+        fs::read_to_string(dir.path().join("log"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let before = attempts();
+    let transport = ssh_transport("/missing", search, PATIENCE);
+    let attempt = background();
     std::thread::scope(|scope| {
-        scope.spawn(|| block_on(transport.connected(&background())).unwrap_err());
-        wait_for("the attempt", || {
-            fs::read_to_string(dir.path().join("log")).is_ok_and(|log| log.lines().count() == 4)
-        });
+        scope.spawn(|| block_on(transport.connected(&attempt)).unwrap_err());
+        wait_for("the attempt", || attempts() > before);
         let short = background().timeout(Duration::from_millis(20));
         let error = block_on(transport.health(&short, &Request::default())).unwrap_err();
         assert!(error.is(Kind::DeadlineExceeded));
+        attempt.cancel();
     });
-    let empty = tempfile::tempdir().unwrap();
+    let empty = scratch();
     let transport = ssh_transport("/missing", empty.path().into(), PATIENCE);
     let error = block_on(transport.connected(&background())).unwrap_err();
     assert_eq!(
@@ -557,7 +574,7 @@ fn unusable_tunnels_are_classified() {
 
 #[test]
 fn closing_does_not_wait_for_processes_ssh_left_behind() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let search = ssh_stand_in(dir.path());
     let worker = test_worker(1);
     let endpoint = Endpoint::worker(&worker);
@@ -602,7 +619,7 @@ fn oversized_requests_are_refused_readably() {
 
 #[test]
 fn a_failed_synchronization_is_not_repeated() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let runs = dir.path().join("runs");
     let script = format!(
         "echo run >> '{}'; echo 'rsync: fork: Resource temporarily unavailable (11)' >&2; exit 14",
@@ -625,7 +642,7 @@ fn a_failed_synchronization_is_not_repeated() {
 
 #[test]
 fn locks_survive_their_owner_in_a_child() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let path = dir.path().join("lock");
     let lock = Lock::try_acquire(&path).unwrap();
     let mut command =

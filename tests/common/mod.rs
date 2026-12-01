@@ -9,8 +9,10 @@ use relay_jobs::{
         config::{Config, Retention, WorkerConfig},
         coordinator::Coordinator,
         model::{PREPARED, Paths, Record, Request, Spec, new_id, valid_id},
+        rpc::Rpc,
         server::{self, Handler},
         store::Store,
+        transport::Transport,
         worker::{self, Worker},
     },
     paths,
@@ -73,18 +75,59 @@ pub fn root_user() -> bool {
         .is_ok_and(|output| output.stdout == b"0\n")
 }
 
+/// Where scratch files live: in memory where programs can also run from there.
+/// Requests have fixed limits, which a disk that stalls for seconds exceeds.
+static SCRATCH: LazyLock<PathBuf> = LazyLock::new(|| {
+    if memory_runs_programs() {
+        "/dev/shm".into()
+    } else {
+        std::env::temp_dir()
+    }
+});
+
+#[cfg(target_os = "linux")]
+fn memory_runs_programs() -> bool {
+    rustix::fs::statvfs("/dev/shm")
+        .is_ok_and(|info| !info.f_flag.contains(rustix::fs::StatVfsMountFlags::NOEXEC))
+        && tempfile::tempdir_in("/dev/shm").is_ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn memory_runs_programs() -> bool {
+    false
+}
+
+/// A scratch directory.
+pub fn scratch() -> TempDir {
+    tempfile::tempdir_in(&*SCRATCH).unwrap()
+}
+
 /// A scratch directory whose sockets fit the kernel's address limit.
 pub fn short_dir() -> TempDir {
+    let root = if SCRATCH.starts_with("/dev/shm") {
+        &SCRATCH
+    } else {
+        Path::new("/tmp")
+    };
     tempfile::Builder::new()
         .prefix("rjt-")
-        .tempdir_in("/tmp")
+        .tempdir_in(root)
         .unwrap()
 }
 
 pub fn write_tool(path: &Path, script: &str) {
-    // A child started meanwhile would hold the file open and keep it from running.
-    relay_jobs::process::creating(|| fs::write(path, script)).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    let draft = path.with_extension("draft");
+    fs::write(&draft, script).unwrap();
+    fs::set_permissions(&draft, fs::Permissions::from_mode(0o755)).unwrap();
+    copy_program(&draft, path);
+    fs::remove_file(draft).unwrap();
+}
+
+/// Copies an executable. A child this process starts meanwhile would hold a
+/// file it writes open and keep it from running, so another process writes it.
+pub fn copy_program(from: &Path, to: &Path) {
+    let copied = Command::new("cp").args([from, to]).status().unwrap();
+    assert!(copied.success());
 }
 
 /// A search path whose `systemd-run` gives supervisors a scratch home, so they
@@ -150,7 +193,7 @@ impl Drop for TestWorker {
 }
 
 pub fn test_worker_with(slots: i64, change: impl FnOnce(&mut Worker, &Path)) -> TestWorker {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let mut worker = Worker::new(
         Store::new(dir.path().join("state")),
         dir.path().join("cache"),
@@ -207,9 +250,7 @@ pub struct Source {
 
 impl Source {
     pub fn new() -> Self {
-        Self {
-            dir: tempfile::tempdir().unwrap(),
-        }
+        Self { dir: scratch() }
     }
 
     pub fn path(&self) -> &Path {
@@ -302,6 +343,22 @@ impl Drop for Endpoint {
     }
 }
 
+/// A client whose requests a loaded machine still answers in time.
+pub fn patient_rpc(socket: impl Into<PathBuf>) -> Rpc {
+    Rpc::new(socket).limited(PATIENCE)
+}
+
+/// A transport whose requests a loaded machine still answers in time.
+pub fn patient_transport(
+    config: WorkerConfig,
+    timeout: Option<Duration>,
+    search: OsString,
+) -> Transport {
+    let mut transport = Transport::new(config, timeout, search);
+    transport.request_limit = PATIENCE;
+    transport
+}
+
 pub fn connects(socket: &Path) -> bool {
     std::os::unix::net::UnixStream::connect(socket).is_ok()
 }
@@ -359,14 +416,15 @@ pub fn coordinator_with(
         state: state.to_owned(),
         ..Paths::default()
     };
+    let mut coordinator =
+        Coordinator::new(&paths, config, binary.into(), retention, search.clone());
+    for worker in &mut coordinator.workers {
+        // A request that times out may still take effect, which tests would
+        // otherwise see on a loaded machine.
+        worker.request_limit = Duration::from_secs(30);
+    }
     TestCoordinator {
-        coordinator: Arc::new(Coordinator::new(
-            &paths,
-            config,
-            binary.into(),
-            retention,
-            search.clone(),
-        )),
+        coordinator: Arc::new(coordinator),
         context: Context::background(),
         search,
     }

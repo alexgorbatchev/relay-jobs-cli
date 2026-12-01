@@ -226,6 +226,12 @@ fn bind(socket: &Path) -> Result<(UnixListener, Bound)> {
         Error::new(format!("listen unix {}: bind: {why}", socket.display()))
     })?;
     let bound = Bound(socket.to_owned());
+    // Systems shorten it to the longest queue they allow, which may be more
+    // than the standard library asks for.
+    rustix::net::listen(&listener, i32::MAX).map_err(|error| {
+        let why = crate::error::reason(&error.into());
+        Error::new(format!("listen unix {}: listen: {why}", socket.display()))
+    })?;
     fs::set_permissions(socket, Permissions::from_mode(0o600))
         .map_err(|error| Error::path("chmod", socket, &error))?;
     listener

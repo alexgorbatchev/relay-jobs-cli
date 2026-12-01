@@ -3,7 +3,7 @@
 use super::{
     config::WorkerConfig,
     diagnostic::{OMITTED, Tail},
-    model::{Health, POLL_INTERVAL, PROTOCOL, Record, Request, WORKER_TIMEOUT},
+    model::{CONNECT_TIMEOUT, Health, POLL_INTERVAL, PROTOCOL, Record, Request, WORKER_TIMEOUT},
     rpc::Rpc,
     store::{Lock, Store},
     sync::sync_guard,
@@ -33,6 +33,8 @@ pub struct Transport {
     pub config: WorkerConfig,
     /// The availability budget of one probe.
     pub timeout: Duration,
+    /// How long one request may take, unless its caller says otherwise.
+    pub request_limit: Duration,
     /// Where ssh, rsync and the programs they run are found.
     pub search: OsString,
     link: Mutex<Option<Link>>,
@@ -103,6 +105,7 @@ impl Transport {
         Self {
             config,
             timeout: timeout.unwrap_or(WORKER_TIMEOUT),
+            request_limit: CONNECT_TIMEOUT,
             search,
             link: Mutex::new(None),
             occupancy: StdMutex::default(),
@@ -161,7 +164,7 @@ impl Transport {
         }
         let opened = if self.config.host.is_empty() {
             Link {
-                rpc: Rpc::new(&self.config.socket),
+                rpc: Rpc::new(&self.config.socket).limited(self.request_limit),
                 tunnel: None,
             }
         } else {
@@ -278,7 +281,7 @@ impl Transport {
                         move || std::fs::exists(socket).unwrap_or(false)
                     })
                     .await {
-                        return Ok(Link { rpc: Rpc::new(socket), tunnel: Some(tunnel) });
+                        return Ok(Link { rpc: Rpc::new(socket).limited(self.request_limit), tunnel: Some(tunnel) });
                     }
                 }
             }

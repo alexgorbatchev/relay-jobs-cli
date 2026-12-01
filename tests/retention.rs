@@ -12,7 +12,6 @@ use relay_jobs::{
         coordinator,
         logs::MAX_LOG_BATCH,
         model::{Record, new_id},
-        rpc::Rpc,
         server::Response,
         store::Store,
         sync::sync_guard,
@@ -122,7 +121,7 @@ fn workers_expire_only_collected_unlocked_and_old_data() {
             continue;
         }
         let endpoint = Endpoint::worker(&worker);
-        let rpc = Rpc::new(&endpoint.socket);
+        let rpc = patient_rpc(&endpoint.socket);
         let target = format!("/jobs/{}/log?stream=stdout&offset=0", record.id());
         let error = rpc.get::<Record>(&background(), &target).unwrap_err();
         assert_eq!(error.api_status(), Some(410));
@@ -200,7 +199,7 @@ fn output_is_acknowledged_only_once_it_is_durable() {
     clean(&worker);
     assert_exists(&worker.store.path(record.id(), "stdout"), true);
     let endpoint = Endpoint::worker(&worker);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let state = dir.path().join("state");
     let open = || {
         coordinator(
@@ -244,7 +243,7 @@ fn workspace_removal_stays_inside_the_cache() {
     let worker = test_worker(1);
     let source = Source::new();
     let record = retained(&worker, &source, "succeeded", 40 * DAY);
-    let outside = tempfile::tempdir().unwrap();
+    let outside = scratch();
     let keep = outside.path().join("keep");
     fs::write(&keep, "keep").unwrap();
     let workspace = Path::new(&record.workspace);
@@ -328,7 +327,7 @@ fn failures_are_reported_and_retried() {
     assert!(worker.cleanup(&background(), now()).outcome().is_err());
     assert_exists(&worker.store.path(&broken, "started"), true);
     let endpoint = Endpoint::worker(&worker);
-    let rpc = Rpc::new(&endpoint.socket);
+    let rpc = patient_rpc(&endpoint.socket);
     for id in ["bad".to_owned(), new_id()] {
         let target = format!("/jobs/{id}/collected");
         assert!(rpc.post(&background(), &target).is_err());
@@ -342,7 +341,7 @@ fn failures_are_reported_and_retried() {
     ended.cancel();
     let error = active.cleanup(&ended, now()).outcome().unwrap_err();
     assert!(error.is(Kind::Canceled));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let state = dir.path().join("state");
     let coordinator = coordinator(&state, vec![]);
     let mut finished = record.clone();
@@ -411,7 +410,7 @@ fn services_clean_at_startup_and_regularly() {
         let worker = test_worker_with(1, |worker, _| worker.retention = retention);
         let source = Source::new();
         let old = retained(&worker, &source, "succeeded", 2 * HOUR);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = scratch();
         let coordinator = coordinator_with(
             &dir.path().join("state"),
             &Default::default(),
@@ -441,7 +440,7 @@ fn services_clean_at_startup_and_regularly() {
             save(&store, &later);
         }
         wait_for("a later pass", || expired(later.id()));
-        let rpc = Rpc::new(&endpoint.socket);
+        let rpc = patient_rpc(&endpoint.socket);
         let want = "job logs expired by retention policy (HTTP 410)";
         let error = rpc.log_size(&background(), old.id(), "stdout").unwrap_err();
         assert_eq!(error.message(), want);
@@ -459,7 +458,7 @@ fn acknowledgments_are_retried() {
     let mut record = retained(&worker, &source, "succeeded", HOUR);
     record.logs_collected = false;
     save(&worker.store, &record);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let state = dir.path().join("state");
     let first = coordinator(&state, vec![]);
     record.worker = "missing".into();
@@ -502,7 +501,7 @@ fn a_refused_acknowledgment_keeps_the_result() {
             handler(request)
         })
     });
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let coordinator = coordinator(
         &dir.path().join("state"),
         vec![worker_config("worker", &endpoint.socket_text(), &[])],

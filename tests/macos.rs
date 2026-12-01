@@ -105,7 +105,7 @@ fn cancellation_and_supervisor_loss_stop_descendants() {
 
 #[test]
 fn stopping_waits_for_the_supervisor() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let store = Store::new(dir.path());
     let id = new_id();
     let held = Lock::try_acquire(&store.path(&id, "execution.lock")).unwrap();
@@ -130,7 +130,7 @@ fn stopping_waits_for_the_supervisor() {
 
 #[test]
 fn completed_jobs_report_their_state() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let context = background().timeout(PATIENCE);
     let marker = dir.path().join("done");
     let plist = dir.path().join("job.plist");

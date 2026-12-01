@@ -9,7 +9,6 @@ use relay_jobs::{
     job::{
         coordinator,
         model::{Health, PROTOCOL, Record, Request, new_id},
-        rpc::Rpc,
         server::{Handler, Response},
         store::Store,
     },
@@ -62,7 +61,7 @@ struct Cluster {
 
 impl Cluster {
     fn new(slots: i64) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = scratch();
         let worker = test_worker(slots);
         let worker_api = Endpoint::worker(&worker);
         let coordinator = coordinator(
@@ -404,7 +403,7 @@ fn receipt(id: &str, state: &str, created: Timestamp, updated: Timestamp) -> Rec
 
 #[test]
 fn receipts_are_presented_newest_first() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let coordinator = coordinator(&dir.path().join("state"), vec![]);
     let api = Endpoint::service(coordinator::handler(&coordinator, &coordinator.context));
     let socket = api.socket_text();
@@ -522,7 +521,7 @@ fn listing_allows_for_the_configured_budget() {
         request.context.sleep(Duration::from_millis(2500));
         Response::json(&health)
     }));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let coordinator = coordinator(
         &dir.path().join("state"),
         vec![worker_config("slow", &slow.socket_text(), &[])],
@@ -572,7 +571,7 @@ fn services_start_verify_rsync_and_stop_cleanly() {
     let coordinator = cli.serve(Path::new(&dir[2]), &args);
     let list = cli.agent(&["worker", "list", "--socket", &dir[2]]);
     assert!(out(&list).contains("\"slots\":1"), "{list:?}");
-    let rpc = Rpc::new(&worker_dir[2]);
+    let rpc = patient_rpc(&worker_dir[2]);
     let source = Source::new();
     let record: Record = rpc
         .call(
@@ -797,7 +796,7 @@ fn settings_come_from_flags_then_toml_then_defaults() {
         }
         let socket = if overridden { &other } else { &socket };
         let service = cli.serve(socket, &args);
-        let health: Health = Rpc::new(socket).get(&background(), "/health").unwrap();
+        let health: Health = patient_rpc(socket).get(&background(), "/health").unwrap();
         assert_eq!(health.slots, slots);
         if overridden {
             std::thread::sleep(Duration::from_millis(200));
@@ -820,7 +819,7 @@ fn settings_come_from_flags_then_toml_then_defaults() {
     let source = Source::new();
     let key = relay_jobs::job::model::workspace_key(source.path().to_str().unwrap());
     let service = cli.serve(&socket, &["worker", "serve", "--config", config]);
-    let _: Record = Rpc::new(&socket)
+    let _: Record = patient_rpc(&socket)
         .call(
             &background(),
             hyper::Method::POST,
@@ -864,7 +863,7 @@ fn workers_find_their_default_configuration() {
         }
         let child = command.spawn().unwrap();
         wait_for("the default socket", || connects(&socket));
-        let health: Health = Rpc::new(&socket).get(&background(), "/health").unwrap();
+        let health: Health = patient_rpc(&socket).get(&background(), "/health").unwrap();
         assert_eq!(health.slots, 3);
         signal_process(child.id(), "HUP");
         assert_eq!(code(&child.wait_with_output().unwrap()), 0);
@@ -1110,7 +1109,7 @@ fn unread_diagnostics_do_not_stop_a_service() {
     let service = Service::started(child);
     wait_for("the service", || connects(&socket));
     std::thread::sleep(Duration::from_millis(500));
-    let rpc = Rpc::new(&socket).limited(Duration::from_secs(5));
+    let rpc = patient_rpc(&socket).limited(Duration::from_secs(5));
     let listed = rpc.get::<Vec<Record>>(&background(), "/jobs");
     let absent = rpc.get::<Record>(&background(), "/nowhere");
     let began = std::time::Instant::now();
@@ -1154,7 +1153,7 @@ fn waiting_jobs_cost_no_threads_and_survive_descriptor_shortage() {
     let pid = child.id();
     let service = Service::started(child);
     wait_for("the service", || connects(&socket));
-    let rpc = Rpc::new(&socket).limited(PATIENCE);
+    let rpc = patient_rpc(&socket);
     let store = Store::new(&state);
     let source = Source::new();
     let mut ids = Vec::new();
@@ -1231,7 +1230,7 @@ fn a_replaced_executable_is_recorded_by_its_path() {
         ),
     );
     let program = cli.path("relay-jobs");
-    fs::copy(BINARY, &program).unwrap();
+    copy_program(BINARY.as_ref(), &program);
     let socket = cli.path("w.sock");
     let plain = cli.command(&[]);
     let mut command = std::process::Command::new(&program);
@@ -1259,7 +1258,7 @@ fn a_replaced_executable_is_recorded_by_its_path() {
     fs::write(&ready, "").unwrap();
     wait_for("the service", || connects(&socket));
     let source = Source::new();
-    let record: Record = Rpc::new(&socket)
+    let record: Record = patient_rpc(&socket)
         .call(
             &background(),
             hyper::Method::POST,
@@ -1320,7 +1319,7 @@ fn configured_paths_have_one_spelling() {
         ],
     );
     let source = Source::new();
-    let record: Record = Rpc::new(&socket)
+    let record: Record = patient_rpc(&socket)
         .call(
             &background(),
             hyper::Method::POST,

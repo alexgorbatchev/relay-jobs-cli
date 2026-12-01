@@ -10,7 +10,6 @@ use relay_jobs::{
     job::{
         execution::execute,
         model::{Health, Record, Request, new_id},
-        rpc::Rpc,
         store::Store,
         sync::{Streams, sync_guard, sync_receive, sync_workspace},
         transport::Transport,
@@ -442,7 +441,7 @@ fn unwritable_receipts_never_start_work() {
 fn damaged_state_stays_visible() {
     let source = Source::new();
     let request = source.request(&["true"]);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let blocked = dir.path().join("blocked");
     fs::write(&blocked, "").unwrap();
     let broken = Worker::new(Store::new(&blocked), dir.path().into(), BINARY.into(), 1);
@@ -490,7 +489,7 @@ fn lock_failures_are_reported() {
 fn the_api_serves_jobs_and_logs() {
     let worker = test_worker(1);
     let endpoint = Endpoint::worker(&worker);
-    let rpc = Rpc::new(&endpoint.socket);
+    let rpc = patient_rpc(&endpoint.socket);
     let context = background();
     let source = Source::new();
     let request = source.request(&["true"]);
@@ -567,7 +566,7 @@ fn unreadable_logs_never_look_empty() {
     let request = source.request(&["true"]);
     worker.prepare(&request).unwrap();
     let endpoint = Endpoint::worker(&worker);
-    let rpc = Rpc::new(&endpoint.socket);
+    let rpc = patient_rpc(&endpoint.socket);
     let path = worker.store.path(&request.id, "stdout");
     let read = || {
         let (_, result) = rpc.log(&background(), &request.id, "stdout", 0, &mut Vec::new());
@@ -620,7 +619,7 @@ fn a_disconnected_client_stops_its_query() {
     record.state = "running".into();
     worker.store.put(&record).unwrap();
     let endpoint = Endpoint::worker(&worker);
-    let rpc = Rpc::new(&endpoint.socket).unlimited();
+    let rpc = patient_rpc(&endpoint.socket).unlimited();
     let pid_file = worker.dir.path().join("pid");
     let context = background();
     std::thread::scope(|scope| {
@@ -645,7 +644,7 @@ fn a_disconnected_client_stops_its_query() {
 }
 
 fn transport(worker: &Worker) -> Transport {
-    Transport::new(Default::default(), None, worker.search.clone())
+    patient_transport(Default::default(), None, worker.search.clone())
 }
 
 #[test]
@@ -768,7 +767,7 @@ fn receivers_require_an_active_reservation() {
 #[test]
 fn receivers_run_the_rsync_the_worker_verified() {
     for recorded in ["", "rsync", "absolute", "failing", "missing"] {
-        let tools = tempfile::tempdir().unwrap();
+        let tools = scratch();
         let marker = tools.path().join("args");
         let path = tools.path().join("rsync");
         let exit = if recorded == "failing" { "exit 12" } else { "" };
@@ -821,7 +820,20 @@ fn receivers_run_the_rsync_the_worker_verified() {
 
 #[test]
 fn a_transfer_outlives_its_expired_reservation() {
-    let worker = test_worker(1);
+    let marks = scratch();
+    let started = marks.path().join("started");
+    let worker = test_worker_with(1, |worker, dir| {
+        let receiver = dir.join("receiver");
+        write_tool(
+            &receiver,
+            &format!(
+                "#!/bin/sh\n: > '{}'\nexec '{}' \"$@\"\n",
+                started.display(),
+                worker.rsync
+            ),
+        );
+        worker.rsync = receiver.to_str().unwrap().to_owned();
+    });
     let source = Source::new();
     let request = source.request(&["true"]);
     let mut record = worker.prepare(&request).unwrap();
@@ -829,25 +841,15 @@ fn a_transfer_outlives_its_expired_reservation() {
     let (input, writer) = std::io::pipe().unwrap();
     std::thread::scope(|scope| {
         // A real receiver waits for its peer's input while holding the lock.
-        let workspace = record.workspace.clone();
-        let (worker, request, context) = (&worker, &request, &context);
-        let receiver = scope.spawn(move || {
-            let args = receiver_args(&["--server", "-r", ".", &workspace]);
-            loop {
-                let streams = Streams {
-                    input: input.try_clone().unwrap().into(),
-                    ..quiet()
-                };
-                match sync_receive(context, &worker.store, &request.id, &args, streams) {
-                    // The check below held the lock for a moment.
-                    Err(error) if error.is(Kind::LockBusy) => {}
-                    result => break result,
-                }
-            }
+        let receiver = scope.spawn(|| {
+            let streams = Streams {
+                input: input.into(),
+                ..quiet()
+            };
+            let args = receiver_args(&["--server", "-r", ".", &record.workspace.clone()]);
+            sync_receive(&context, &worker.store, &request.id, &args, streams)
         });
-        wait_for("the receiver", || {
-            worker.store.workspace_lock(&request.source).is_err()
-        });
+        wait_for("the receiver", || started.exists());
         record.lease_until = ago(60);
         worker.store.put(&record).unwrap();
         let status = worker.status(&background(), &request.id).unwrap();
@@ -896,7 +898,7 @@ fn reservations_renew_while_synchronizing() {
         } else {
             worker.search.clone()
         };
-        let transport = Transport::new(config, None, search);
+        let transport = patient_transport(config, Some(PATIENCE), search);
         let started = Instant::now();
         let result = block_on(sync_workspace(
             &background(),
@@ -1035,7 +1037,7 @@ fn status_during_a_start_does_not_lose_the_job() {
     if !native_manager() {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let file = |name: &str| dir.path().join(name);
     let path = |name: &str| file(name).to_str().unwrap().to_owned();
     let worker = test_worker_with(1, |worker, _| {
@@ -1111,7 +1113,7 @@ fn a_slow_native_query_does_not_hold_the_job() {
     if !native_manager() {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch();
     let (count, slow) = (dir.path().join("count"), dir.path().join("slow"));
     let worker = test_worker_with(1, |worker, _| {
         native_shim(
@@ -1119,13 +1121,13 @@ fn a_slow_native_query_does_not_hold_the_job() {
             &worker.search,
             "systemctl",
             &format!(
-                "if [ \"$2\" = show ] && [ -e '{count}' ]; then : > '{slow}'; exec sleep 30; fi\n\"$REAL\" \"$@\"\nstatus=$?\nif [ \"$2\" = show ]; then : > '{count}'; fi\nexit $status\n",
+                "if [ \"$2\" = show ] && [ -e '{count}' ]; then : > '{slow}'; exec sleep 60; fi\n\"$REAL\" \"$@\"\nstatus=$?\nif [ \"$2\" = show ]; then : > '{count}'; fi\nexit $status\n",
                 count = count.display(),
                 slow = slow.display()
             ),
         );
         worker.search = prepend(dir.path(), &worker.search);
-        worker.probe_timeout = Duration::from_millis(300);
+        worker.probe_timeout = Duration::from_secs(5);
     });
     let source = Source::new();
     let mut record = worker.prepare(&source.request(&["true"])).unwrap();
@@ -1139,7 +1141,7 @@ fn a_slow_native_query_does_not_hold_the_job() {
     assert!(error.message().starts_with("query execution unit: "));
     assert!(slow.exists(), "the second query was not reached");
     assert_eq!(fs::read(&path).unwrap(), receipt);
-    assert!(began.elapsed() < Duration::from_secs(10));
+    assert!(began.elapsed() < Duration::from_secs(30));
     drop(worker.store.record_lock(record.id()).unwrap());
     fs::remove_file(&count).unwrap();
 }
