@@ -2,15 +2,17 @@
 
 Generic Linux/macOS batch runner. Executable: `relay-jobs`.
 
+Rust package with a library, `relay_jobs`, and the executable. The last Go revision is on the `go-legacy` branch.
+
 ## Shared policy
 
 Load the `programming` skill before changing code, tests, recipes, CI, the usage skill, releases, or Git branches, and follow the references it selects:
 
 - Testing and coverage: which checks to run, when to run them, coverage targets, and recorded durations.
-- Go conventions, Go justfile, and task automation: code, recipes, and formatting.
-- CLI best practices and the Go CLI guide: commands, help, output modes, and the usage skill.
+- Rust conventions, justfile, testing and releases, and disk usage.
+- CLI best practices and the Rust CLI guide: commands, help, output modes, and the usage skill.
 - Git integration: landing and publishing commits.
-- Release policy and Go CI and releases: notes, tags, and publication, within [Publication limits](#publication-limits).
+- Release policy: notes, tags, and publication, within [Publication limits](#publication-limits).
 
 Load `docs-writer` before changing README.md or this file, and `prompt-writer` as well for this file. The sections below add this repository's commands, contracts, and limits. If a skill is unavailable, follow these sections, suspend only decisions that need it, and report which one was missing.
 
@@ -18,22 +20,34 @@ Load `docs-writer` before changing README.md or this file, and `prompt-writer` a
 
 The CLI is the primary deliverable, so `run` and `run-ai` invoke it.
 
-- `just setup`: download module dependencies. It does not install system packages. Development needs Go 1.27.3+, OpenSSH, rsync 3.0.0+, and just. On macOS install Homebrew `rsync`; the bundled openrsync lacks `--protect-args`.
+- `just setup`: prepare the Rust components and fetch dependencies. It does not install system packages. Development needs stable Rust, OpenSSH, rsync 3.0.0+, and just. On macOS install Homebrew `rsync`; the bundled openrsync lacks `--protect-args`.
 - `just run <args>` and `just run-ai <args>`: run from source in human or agent mode.
-- `just build`: write `bin/relay-jobs`. `just build-macos`: cross-compile the macOS amd64 binary and the `internal/job` test binary into `bin/`.
-- `just fmt`: rewrite source with `go fmt`.
-- `just lint` (alias `vet`): `go mod tidy -diff` and `go vet`.
-- `just test`: run every package with the race detector.
-- `just check`: run `lint`, then every package with the race detector, and require 90% statement coverage combined across all packages. It does not check formatting or measure each package's line and function coverage.
+- `just build`: write the optimized `bin/relay-jobs`.
+- `just fmt`: format source. `just fmt-check` and `just lint` verify without rewriting.
+- `just test`: run every test. `just coverage`: the same with at least 90% line and function coverage.
+- `just check`: formatting, strict Clippy, tests, and coverage.
 
 ## Tests
 
-- Run one test while developing: `GOWORK=off go test -count=1 -race ./internal/job -run '^TestName$'`, with the package and test that cover the change.
-- Besides Go imports, select tests by these inputs: `cmd/relay-jobs` tests parse every non-test Go file in the repository and read `skills/relay-jobs/SKILL.md`; `internal/job` tests build and run `cmd/relay-jobs`. A non-test Go change therefore selects its own package, `cmd/relay-jobs`, and `internal/job`; a usage-skill change selects `cmd/relay-jobs`; a test-only change selects its own package. No test reads README.md, this file, `docs/`, or `examples/`.
-- Use real temporary files, sockets, and native supervisors.
-- Linux lifecycle tests require an active systemd user manager. macOS native tests require the launchd user domain. Gate backend-agnostic integration tests on the native manager (systemd on Linux, launchd on macOS), not on systemd alone. Keep platform-only code and tests in `_linux`/`_darwin` files so `just check` meets 90% coverage on both platforms. Permission tests skip when running as root.
-- Real SSH tests use `RELAY_JOBS_SSH_TEST_HOST` and `RELAY_JOBS_SSH_TEST_SOCKET`; point them at an isolated matching worker. Cross-compiled tests accept `RELAY_JOBS_TEST_BINARY`.
-- CI runs on `main`, pull requests, and version tags, on Linux and macOS. It verifies the Linux user manager before testing, and enforces the coverage minimum on Linux only.
+- Run one test while developing: `cargo test --test worker <name>` or `cargo test --lib <name>`, with the file that covers the change.
+- `tests/common/mod.rs` holds the fixtures. `tests/arguments.rs` compares argument handling with `tests/fixtures/arguments.json`, which was recorded from the Go implementation; change an entry only together with the documented interface. `tests/help.rs` reads `skills/relay-jobs/SKILL.md` and every source file. No test reads README.md, this file, `docs/`, or `examples/`.
+- Use real temporary files, sockets, and native supervisors. Tests never reach the network, real services, or the user's home: run the executable through `Cli`, which clears the environment, and start supervisors through the fixtures' search path, whose `systemd-run` gives them a scratch home.
+- Linux lifecycle tests require an active systemd user manager and skip without one. macOS tests in `tests/macos.rs` require the launchd user domain. Service installation is tested against a stand-in for systemctl, and SSH against a stand-in for ssh; never install a service into the real user manager.
+- Permission tests skip when running as root.
+- `cargo clippy --target aarch64-apple-darwin` checks the macOS code on Linux only with a C compiler for that target. Only macOS CI runs it.
+- CI runs on `main`, pull requests, and for releases, on Linux and macOS. It verifies the Linux user manager before testing, and enforces the coverage minimum on Linux only.
+
+## Architecture
+
+- `src/cli.rs` and `src/cli/`: definitions, argument grammar, settings, output, and commands. Clap definitions describe the interface for help, completion, and skill checks; `args.rs` reads the command line with the stable grammar and errors.
+- `src/job/`: model, store and locks, configuration, HTTP client and server, worker, coordinator, transport, synchronization, retention, and the native backends (`backend_linux.rs`, `backend_macos.rs`).
+- `src/context.rs`: cancellation and deadlines. Network and process work runs as tasks of one shared Tokio runtime and is always bounded by a `Context`. Tasks never block: run disk work, locks and process starts through `blocking`, on threads of which services keep some ready.
+- `src/job/monitor.rs`: one task per unfinished job. Waiting jobs cost no threads, and one job per polling interval asks a worker that was full. A failed step is repeated, so no job is left without its monitor; a monitor's bookkeeping is a drop guard.
+- `src/job/coordinator.rs`: the job table's lock is never held across disk or network work. Submission and cancellation of one ID exclude each other with a claim. Errors of kind `Exhausted` mean only that this process could not create a connection; a full backlog is the peer's failure.
+- `src/process.rs`: start every program with `process::spawn`, which restores the original file limit and default signals and never falls back to a shell. Create pipes and sockets through `process::creating`, or `poll_creating` in a task.
+- `src/log.rs`: services write diagnostics on a thread of their own; a backlog nobody reads is dropped.
+- `src/error.rs`: errors with the kind callers act on. Adding context drops the missing and already-exists kinds, which describe only the caller's own resource.
+- `src/json.rs`: receipt, request, reply, and TOML decoding. Receipts, requests, and configuration are strict; replies accept unknown fields.
 
 ## Contracts
 
@@ -42,32 +56,32 @@ The CLI is the primary deliverable, so `run` and `run-ai` invoke it.
 - Coordinator and worker defaults use separate state/cache directories and sockets. Never reuse daemon state for different instances.
 - Probe worker availability concurrently within the positive `--worker-timeout` budget (default 1s, TOML `[coordinator] worker_timeout`), including connection-lock wait, SSH setup and health response. Listing preserves configuration order and returns per-worker errors; its client deadline must outlast the probe budget. Persist explicit timeout installation overrides and reread TOML on restart.
 - Persist assignment before submission. Reconcile ambiguous replies on the same worker and ID; never replay elsewhere or fall back after start submission.
-- Request equality is exhaustive. Nil and empty collections compare equally after JSON omission.
+- Request equality is exhaustive. Absent and empty collections are equal.
 - Reservations cover sync and execution; a native lock also covers rsync receivers. Preserve excluded dependency directories during checksum synchronization.
+- Any supported version of the client, coordinator, worker, and supervisor may meet any other: the socket protocol, receipts, locks, markers, hidden commands, and their arguments stay compatible in both directions. Timestamps keep nanoseconds and the zero time `0001-01-01T00:00:00Z`.
 - Keep file writes atomic and durable, original stdout/stderr bytes separate, collection batches bounded, and workspace release after process cleanup.
 - Linux uses systemd execution units; macOS uses separate launchd supervisor and command jobs with `ProcessType` `Standard`; `Background` lets macOS delay and throttle user-requested commands on any busy Mac, including local fallback on the coordinator. Supervisor loss stops descendants and produces an explicit lost result.
 - Stopping execution returns only after the supervisor exits. `launchctl bootout` returns early, so macOS waits for the supervisor's per-job `execution.lock`, held until its workspace lock and final receipt are released.
-- Declare external executables and minimum versions in `internal/deps` with godeps, and use godeps for agent-mode detection. Serve commands call godeps `Ensure`. Workers record the verified absolute rsync in each reservation; the SSH sync receiver runs that path and never searches sshd's command PATH.
+- Declare external executables and minimum versions in `src/deps.rs` with cli-deps, and use cli-deps for agent-mode detection. Serve commands call `deps::ensure` and pass the resulting search path to every process they start; the process environment itself is never changed. Workers record the verified absolute rsync in each reservation; the SSH sync receiver runs that path and never searches sshd's command PATH.
 - Parse only direct job properties in native launchctl status dumps. Nested coalition/environment dictionaries reuse `state` and exit-status keys; their values must never override the job. Preserve annotated sysexits values such as `78: EX_CONFIG` as the numeric command status.
 - Retention preserves receipts, execution markers and lock files indefinitely. Worker logs require durable collection acknowledgment. Mark logs expired before deleting streams; never delete active/locked workspaces or a local source checkout.
 - Commands are trusted user workloads, without a sandbox, TTY, interactive stdin, or implicit environment forwarding. Source reads are not snapshots.
 
 ## CLI and documentation
 
-- Implement commands with Cobra and `github.com/alexgorbatchev/cobra-help-tree/v4`, and document positional arguments in `techCatalog`. Human help falls back to 80 columns when the terminal width is unknown.
-- Canonical usage skill: `skills/relay-jobs/SKILL.md`. `HelpOptions.Skill` (`skillSource` in `cmd/relay-jobs/help.go`) makes cobra-help-tree add the `skill` command, which prints the GitHub installation command and URL identically in both modes, offline, and opens every agent help screen with the skill alert; cobra-help-tree detects agent mode for help screens itself. Do not hand-roll the skill command or alert.
-- Update the usage skill in the same change as any command, argument, flag, default, environment variable, TOML field, output, or side-effect change, update its `last_modified`, and verify it against the implementation and pinned dependencies; `cobrahelptree.SkillOmissions` tests fail on undocumented commands, flags, types, and defaults. Update README, examples, and tests in the same change too.
-- Help states effective defaults. Fixed-role commands register their role's `job.DefaultPaths`; runtime-resolved values (`--socket`, `service install` paths) register empty defaults and describe the resolution in usage, including the TOML key that supplies it. Declare every environment variable the CLI reads in `techCatalog` `Env`; tests compare help with `configure` and scan sources for reads.
+- Define commands with Clap and cli-command-kit, and document environment variables in the catalog in `src/cli/definition.rs`. Human help falls back to 80 columns when the terminal width is unknown.
+- Canonical usage skill: `skills/relay-jobs/SKILL.md`. `HelpOptions::skill` makes cli-command-kit add the `skill` command, which prints the GitHub installation command and URL identically in both modes, offline, and opens every agent help screen with the skill alert. Do not hand-roll the skill command or alert.
+- Update the usage skill in the same change as any command, argument, flag, default, environment variable, TOML field, output, or side-effect change, update its `last_modified`, and verify it against the implementation and pinned dependencies; `skill_omissions` tests fail on undocumented commands, flags, types, and defaults. Update README, examples, and tests in the same change too.
+- Help states effective defaults. Fixed-role commands register their role's `default_paths`; runtime-resolved values (`--socket`, `service install` paths) register no defaults and describe the resolution in usage, including the TOML key that supplies it. Declare every environment variable the CLI reads in the help catalog; tests scan sources for reads.
 - Only config/socket are global; state/cache belong to serve/install commands and worker-timeout to coordinator serve, worker list, and coordinator installation. Reject irrelevant role-specific installation flags.
-- Human job receipts use labeled text; worker listings use go-pretty tables with Status and occupied/total Slots. Unknown health and unassessed workspace warmth display as `—`. Agent mode uses JSON. Job list reads coordinator receipts newest first, with ID tie-breaking. Receipt duration includes queueing, synchronization, and execution through terminal update or the current query.
-- Fold home directories in displayed paths through `internal/display`. Keep subprocess and stored paths absolute.
+- Human job receipts use labeled text; worker listings use tables with Status and occupied/total Slots. Unknown health and unassessed workspace warmth display as `—`. Agent mode uses JSON. Job list reads coordinator receipts newest first, with ID tie-breaking. Receipt duration includes queueing, synchronization, and execution through terminal update or the current query.
+- Fold home directories in displayed paths through `paths::display`. Keep subprocess and stored paths absolute.
 
 ## Releases
 
-- Write `docs/releases/<tag>.md` before tagging. The release workflow passes it to GoReleaser as the release notes and fails without it.
-- Pushing a `v*` tag runs the CI workflow on both platforms before GoReleaser publishes Linux/macOS amd64/arm64 archives and checksums.
-- Keep GoReleaser changelog processing enabled: `--release-notes` supplies the curated text, while `changelog.disable` would discard it.
-- After creating the tag and before pushing it, build its artifacts locally with `goreleaser release --clean --skip=publish --release-notes docs/releases/<tag>.md`. Inspect the archives, verify checksums, and confirm that the binary's `--version` matches the tag.
+- Set the version in `Cargo.toml` and write `docs/releases/v<version>.md` before tagging. The release workflow uses that file as the release notes and fails without it.
+- Pushing a `v*` tag runs the CI workflow on both platforms, then builds static Linux and macOS binaries for amd64 and arm64 and publishes `relay-jobs_<version>_<os>_<arch>.tar.gz` archives with `checksums.txt`. The archives contain the executable, LICENSE, README.md, and `examples/`.
+- Run the workflow manually (`workflow_dispatch`) to build and package every archive without publishing. Inspect the archives and confirm that the binary's `--version` matches before tagging.
 
 ## Publication limits
 
