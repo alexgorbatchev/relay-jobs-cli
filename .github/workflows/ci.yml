@@ -1,10 +1,12 @@
 name: CI
 
 on:
+  workflow_dispatch:
+  workflow_call:
   push:
     branches: [main]
   pull_request:
-  workflow_call:
+    branches: [main]
 
 permissions:
   contents: read
@@ -15,17 +17,26 @@ concurrency:
 
 jobs:
   verify:
-    timeout-minutes: 10
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.0'
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          go-version-file: go.mod
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --component rustfmt --component llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+      - uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2
+        if: runner.os == 'Linux'
+        with:
+          tool: cargo-llvm-cov
       - name: Ensure modern macOS rsync
         if: runner.os == 'macOS'
         run: brew list --versions rsync >/dev/null || brew install rsync
@@ -40,15 +51,11 @@ jobs:
           systemctl --user show-environment >/dev/null
           echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
           echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
-      - name: Module hygiene
-        run: go mod tidy -diff
-      - name: Build
-        run: go build ./...
-      - name: Static analysis
-        run: go vet ./...
-      - name: Race and native execution tests
-        run: go test -v -count=1 -timeout=2m -race -coverpkg=./... -coverprofile=coverage.out ./...
-      - name: Require Linux statement coverage
+      - name: Check
         if: runner.os == 'Linux'
-        run: |
-          go tool cover -func=coverage.out | awk '$1 == "total:" { sub(/%$/, "", $3); found=1; printf "Coverage: %s%%\n", $3; if ($3+0 < 90) exit 1 } END { if (!found) exit 1 }'
+        run: just check
+      # Coverage excludes macOS code on Linux and the other way around; the
+      # minimum applies on Linux.
+      - name: Check
+        if: runner.os == 'macOS'
+        run: just fmt-check lint test
