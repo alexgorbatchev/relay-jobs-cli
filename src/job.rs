@@ -5,6 +5,7 @@
 pub mod backend;
 pub mod config;
 pub mod coordinator;
+mod cpu;
 pub mod diagnostic;
 pub mod execution;
 pub mod logs;

@@ -282,6 +282,8 @@ pub struct Health {
     pub busy: i64,
     pub slots: i64,
     pub warm: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<u8>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<String>,
 }
@@ -292,6 +294,7 @@ impl Shaped for Health {
         ("busy", Shape::Leaf),
         ("slots", Shape::Leaf),
         ("warm", Shape::Leaf),
+        ("cpu_percent", Shape::Leaf),
         ("missing", STRINGS),
     ]);
 }

@@ -363,6 +363,7 @@ mod tests {
                     busy: 1,
                     warm: true,
                     missing: vec!["go".into(), "rsync".into()],
+                    ..Health::default()
                 },
                 error: String::new(),
             },

@@ -55,6 +55,7 @@ The CLI is the primary deliverable, so `run` and `run-ai` invoke it.
 - TOML paths resolve relative to the config file, with leading `~` expansion. CLI paths resolve from the caller's working directory. CLI flags override TOML. Service installation persists only explicit CLI overrides so TOML is reloaded on restart.
 - Coordinator and worker defaults use separate state/cache directories and sockets. Never reuse daemon state for different instances.
 - Probe worker availability concurrently within the positive `--worker-timeout` budget (default 1s, TOML `[coordinator] worker_timeout`), including connection-lock wait, SSH setup and health response. Listing preserves configuration order and returns per-worker errors; its client deadline must outlast the probe budget. Persist explicit timeout installation overrides and reread TOML on restart.
+- Sample host CPU use independently of probes. Include the optional reading in scheduling probes and keep worker listings stable. Rank eligible free-slot workers by CPU band only when all candidates report a valid reading, then by workspace warmth, occupied slots, and name.
 - Persist assignment before submission. Reconcile ambiguous replies on the same worker and ID; never replay elsewhere or fall back after start submission.
 - Request equality is exhaustive. Absent and empty collections are equal.
 - Reservations cover sync and execution; a native lock also covers rsync receivers. Preserve excluded dependency directories during checksum synchronization.

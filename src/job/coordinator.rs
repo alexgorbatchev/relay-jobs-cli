@@ -307,12 +307,21 @@ impl Coordinator {
                 }
             }
         }
+        // Compare CPU use only when every candidate has a valid reading.
+        let compare_cpu = available
+            .iter()
+            .all(|candidate| candidate.health.cpu_percent.is_some_and(|cpu| cpu <= 100));
+        let rank = |health: &Health| {
+            let cpu_band = health
+                .cpu_percent
+                .filter(|_| compare_cpu)
+                .map(|cpu| cpu / 10);
+            (cpu_band, !health.warm, health.busy)
+        };
         available.sort_by(|a, b| {
-            (!a.health.warm, a.health.busy, &a.transport.config.name).cmp(&(
-                !b.health.warm,
-                b.health.busy,
-                &b.transport.config.name,
-            ))
+            rank(&a.health)
+                .cmp(&rank(&b.health))
+                .then_with(|| a.transport.config.name.cmp(&b.transport.config.name))
         });
         if available.is_empty() && !misconfigured.is_empty() {
             return Err(Error::new(format!(

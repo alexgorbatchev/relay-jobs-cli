@@ -3,6 +3,7 @@
 use super::{
     backend,
     config::Retention,
+    cpu::CpuUsage,
     model::{
         CANCELED, CANCELED_EXIT, CANCELING, Health, INFRASTRUCTURE_EXIT, LOST, PREPARED, PROTOCOL,
         RUNNING, Record, Request, STARTING, valid_id, workspace_key,
@@ -11,7 +12,7 @@ use super::{
     store::Store,
 };
 use crate::{
-    context::Context,
+    context::{Context, block_on, runtime},
     duration::Span,
     error::{Error, Kind, Result},
     paths,
@@ -48,6 +49,7 @@ pub struct Worker {
     pub probe_timeout: Duration,
     reservations: Mutex<Option<BTreeSet<String>>>,
     checked: Mutex<HashMap<String, Instant>>,
+    cpu: CpuUsage,
 }
 
 /// Held while reservations are read and made.
@@ -67,6 +69,7 @@ impl Worker {
             probe_timeout: EXECUTION_PROBE_TIMEOUT,
             reservations: Mutex::new(None),
             checked: Mutex::new(HashMap::new()),
+            cpu: CpuUsage::default(),
         }
     }
 
@@ -319,6 +322,9 @@ impl Worker {
         }
         let workspace = workspace_path(&self.cache, source);
         health.warm = std::fs::metadata(workspace).is_ok();
+        if !source.is_empty() {
+            health.cpu_percent = self.cpu.percent();
+        }
         health.missing = requires
             .iter()
             .filter(|name| paths::look_path(OsStr::new(name), &self.search).is_err())
@@ -399,13 +405,24 @@ fn route(worker: &Worker, request: &server::Request) -> Response {
 /// Serves a worker's API and its maintenance until the context ends.
 pub fn serve(context: &Context, socket: &Path, worker: &Arc<Worker>) -> Result<()> {
     worker.retention.validate()?;
+    let context = context.child();
+    let mut sampler = None;
     let cleaner = worker.clone();
-    super::retention::serve_maintained(
-        context,
+    let result = super::retention::serve_maintained(
+        &context,
         socket,
         worker.retention.interval,
         &handler(worker).into(),
-        || Ok(()),
+        || {
+            let (context, worker) = (context.clone(), worker.clone());
+            sampler = Some(runtime().spawn(async move { worker.cpu.sample(&context).await }));
+            Ok(())
+        },
         Arc::new(move |context, now| cleaner.cleanup(context, now)),
-    )
+    );
+    context.cancel();
+    if let Some(sampler) = sampler {
+        let _ = block_on(sampler);
+    }
+    result
 }

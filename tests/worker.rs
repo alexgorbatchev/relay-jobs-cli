@@ -486,6 +486,24 @@ fn lock_failures_are_reported() {
 }
 
 #[test]
+fn a_serving_worker_reports_cpu_use_on_scheduling_probes() {
+    let worker = test_worker(1);
+    let served = worker.worker.clone();
+    let endpoint = Endpoint::serving(move |context, socket| {
+        relay_jobs::job::worker::serve(context, socket, &served)
+    });
+    let rpc = patient_rpc(&endpoint.socket);
+    let context = background().timeout(PATIENCE);
+    wait_for("host CPU sample", || {
+        let health: Health = rpc.get(&context, "/health?source=%2Fcheckout").unwrap();
+        health.cpu_percent.is_some_and(|percent| percent <= 100)
+    });
+    let health: Health = rpc.get(&context, "/health").unwrap();
+    assert_eq!(health.cpu_percent, None);
+    endpoint.stop().unwrap();
+}
+
+#[test]
 fn the_api_serves_jobs_and_logs() {
     let worker = test_worker(1);
     let endpoint = Endpoint::worker(&worker);

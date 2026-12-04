@@ -1411,54 +1411,65 @@ fn many_cancellations_occupy_no_threads() {
 }
 
 #[test]
-fn candidates_rank_warm_then_idle_then_name() {
-    let health = |warm, busy| Health {
+fn candidates_rank_cpu_then_warmth_occupancy_and_name() {
+    let health = |warm, busy, cpu_percent| Health {
         protocol: PROTOCOL,
         slots: 4,
         warm,
         busy,
+        cpu_percent,
         ..Health::default()
     };
-    let endpoints: Vec<_> = [
-        ("d", health(false, 0)),
-        ("c", health(true, 2)),
-        ("b", health(true, 1)),
-        ("a", health(true, 2)),
-        ("full", health(true, 4)),
-    ]
-    .into_iter()
-    .map(|(name, health)| (name, Endpoint::new(slow(Duration::ZERO, health))))
-    .collect();
-    let dir = scratch();
-    let coordinator = coordinator_with(
-        &dir.path().join("state"),
-        &Config {
-            coordinator: relay_jobs::job::config::CoordinatorSettings {
-                worker_timeout: Some("30s".into()),
-            },
-            ..workers_config(
-                endpoints
-                    .iter()
-                    .map(|(name, endpoint)| worker_config(name, &endpoint.socket_text(), &[]))
-                    .collect(),
-            )
-        },
-        BINARY,
-        Retention::default(),
-    );
-    let source = Source::new();
-    let record = Record {
-        request: source.request(&["true"]),
-        ..Record::default()
-    };
-    let (candidates, busy) =
-        block_on(coordinator.candidates(&background(), &record, &mut Seen::default())).unwrap();
-    assert!(busy);
-    let names: Vec<_> = candidates
-        .iter()
-        .map(|candidate| candidate.transport.config.name.as_str())
+    for (cpu, expected) in [
+        (
+            [Some(11), Some(32), Some(39), Some(34)],
+            ["d", "b", "a", "c"],
+        ),
+        ([Some(11), Some(32), None, Some(34)], ["b", "a", "c", "d"]),
+        ([None; 4], ["b", "a", "c", "d"]),
+    ] {
+        let [d, c, b, a] = cpu;
+        let endpoints: Vec<_> = [
+            ("d", health(false, 0, d)),
+            ("c", health(true, 2, c)),
+            ("b", health(true, 1, b)),
+            ("a", health(true, 2, a)),
+            ("full", health(true, 4, None)),
+        ]
+        .into_iter()
+        .map(|(name, health)| (name, Endpoint::new(slow(Duration::ZERO, health))))
         .collect();
-    assert_eq!(names, ["b", "a", "c", "d"]);
+        let dir = scratch();
+        let coordinator = coordinator_with(
+            &dir.path().join("state"),
+            &Config {
+                coordinator: relay_jobs::job::config::CoordinatorSettings {
+                    worker_timeout: Some("30s".into()),
+                },
+                ..workers_config(
+                    endpoints
+                        .iter()
+                        .map(|(name, endpoint)| worker_config(name, &endpoint.socket_text(), &[]))
+                        .collect(),
+                )
+            },
+            BINARY,
+            Retention::default(),
+        );
+        let source = Source::new();
+        let record = Record {
+            request: source.request(&["true"]),
+            ..Record::default()
+        };
+        let (candidates, busy) =
+            block_on(coordinator.candidates(&background(), &record, &mut Seen::default())).unwrap();
+        assert!(busy);
+        let names: Vec<_> = candidates
+            .iter()
+            .map(|candidate| candidate.transport.config.name.as_str())
+            .collect();
+        assert_eq!(names, expected);
+    }
 }
 
 #[test]
