@@ -4,7 +4,7 @@ description: Use when submitting remote commands, configuring workers, inspectin
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-22 22:15
-  last_modified: 2026-12-04 11:06
+  last_modified: 2026-12-04 11:32
   status: current
 ---
 
@@ -61,7 +61,7 @@ labels = ["linux"]
 
 Optional user tables: `[paths]` accepts `state`, `cache`, `socket`; `[worker]` accepts positive `slots`; `[coordinator]` accepts a positive `worker_timeout` duration string (default `"1s"`); `[retention]` accepts duration strings `logs`, `workspaces`, `interval`. They supply defaults for the corresponding serve/install flags. Unknown keys and invalid values fail. Services reread TOML on restart; explicit installation flags remain overrides.
 
-Use SSH aliases with preconfigured keys and trusted host keys. An omitted `host` connects to a local worker socket, useful for additional local agents. Worker names are unique; `local` identifies fallback and is reserved. Configure multiple entries to enable scheduling. Among matching workers with free slots, Relay Jobs prefers lower recent host CPU use in 10-percentage-point bands, then warm workspaces, fewer occupied slots, and worker name. If any candidate lacks a recent CPU reading, ranking starts with workspace warmth. Busy workers queue jobs. Availability probes run concurrently within `--worker-timeout`, covering connection-lock wait, SSH setup and health response. This does not limit command execution. Authentication, host-key, protocol, and missing-tool errors require configuration repair.
+Use SSH aliases with preconfigured keys and trusted host keys. An omitted `host` connects to a local worker socket, useful for additional local agents. Worker names are unique; `local` identifies fallback and is reserved. Configure multiple entries to enable scheduling. Among matching workers with free slots, Relay Jobs prefers lower 15-second average host CPU use in 10-percentage-point bands, then warm workspaces, fewer occupied slots, and worker name. If any candidate lacks a recent CPU reading, ranking starts with workspace warmth. Busy workers queue jobs. Availability probes run concurrently within `--worker-timeout`, covering connection-lock wait, SSH setup and health response. This does not limit command execution. Authentication, host-key, protocol, and missing-tool errors require configuration repair.
 
 For mixed operating systems, specify `--workers` or `--labels` on platform-dependent jobs. Without either filter, any configured worker is eligible. Exclude host-built dependencies and caches before synchronizing to another OS.
 

@@ -2,11 +2,13 @@
 
 use crate::context::{Context, blocking};
 use std::{
+    collections::VecDeque,
     sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
 const INTERVAL: Duration = Duration::from_secs(1);
+const WINDOW: Duration = Duration::from_secs(15);
 const MAX_AGE: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
@@ -20,17 +22,44 @@ impl CpuUsage {
     }
 
     pub async fn sample(&self, context: &Context) {
-        let mut previous = blocking(counters).await;
-        while context.run(tokio::time::sleep(INTERVAL)).await.is_ok() {
+        let mut history = History::default();
+        let mut timer = tokio::time::interval(INTERVAL);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while context.run(timer.tick()).await.is_ok() {
             let (time, current) = blocking(|| (Instant::now(), counters())).await;
-            let sample = previous
-                .zip(current)
-                .and_then(|(previous, current)| current.percent_since(previous))
-                .map(|percent| (time, percent));
+            let sample = history.record(time, current).map(|percent| (time, percent));
             *self.0.lock().unwrap_or_else(PoisonError::into_inner) = sample;
-            previous = current;
         }
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+#[derive(Default)]
+struct History(VecDeque<(Instant, Counters)>);
+
+impl History {
+    fn record(&mut self, time: Instant, current: Option<Counters>) -> Option<u8> {
+        let Some(current) = current else {
+            self.0.clear();
+            return None;
+        };
+        if self.0.back().is_some_and(|&(previous_time, previous)| {
+            time.duration_since(previous_time) > MAX_AGE
+                || current.active < previous.active
+                || current.idle < previous.idle
+        }) {
+            self.0.clear();
+        }
+        self.0.push_back((time, current));
+        // Keep the closest snapshot at or before the start of the window.
+        while self
+            .0
+            .get(1)
+            .is_some_and(|&(next, _)| time.duration_since(next) >= WINDOW)
+        {
+            self.0.pop_front();
+        }
+        current.percent_since(self.0.front()?.1)
     }
 }
 
@@ -117,6 +146,46 @@ fn counters() -> Option<Counters> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn averages_recent_ticks_and_drops_old_load() {
+        let mut history = History::default();
+        let start = Instant::now();
+        let mut record = |seconds, active, idle| {
+            history.record(
+                start + Duration::from_secs(seconds),
+                Some(Counters { active, idle }),
+            )
+        };
+        assert_eq!(record(0, 0, 0), None);
+        for second in 1..15 {
+            assert_eq!(record(second, 0, second * 100), Some(0));
+        }
+        assert_eq!(record(15, 100, 1400), Some(6));
+        assert_eq!(record(16, 200, 1400), Some(13));
+        for second in 17..29 {
+            record(second, (second - 14) * 100, 1400);
+        }
+        assert_eq!(record(29, 1500, 1400), Some(100));
+    }
+
+    #[test]
+    fn starts_a_fresh_window_after_an_interruption() {
+        let mut history = History::default();
+        let start = Instant::now();
+        let mut record =
+            |seconds, counters| history.record(start + Duration::from_secs(seconds), counters);
+        let ticks = |active, idle| Some(Counters { active, idle });
+        assert_eq!(record(0, ticks(0, 0)), None);
+        assert_eq!(record(1, ticks(100, 0)), Some(100));
+        assert_eq!(record(2, None), None);
+        assert_eq!(record(3, ticks(300, 0)), None);
+        assert_eq!(record(4, ticks(300, 100)), Some(0));
+        assert_eq!(record(8, ticks(700, 100)), None);
+        assert_eq!(record(9, ticks(800, 100)), Some(100));
+        assert_eq!(record(10, ticks(0, 0)), None);
+        assert_eq!(record(11, ticks(0, 100)), Some(0));
+    }
 
     #[test]
     fn calculates_host_usage_from_counter_deltas() {
