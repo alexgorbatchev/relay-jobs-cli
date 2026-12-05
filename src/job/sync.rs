@@ -16,8 +16,12 @@ use std::{ffi::OsString, path::Path, process::Stdio, time::Duration};
 /// How often a running synchronization renews its reservation.
 pub const LEASE_REFRESH: Duration = Duration::from_secs(30);
 
-/// Synchronizes while keeping the worker's reservation alive. A reservation
-/// that cannot be renewed stops the transfer.
+// Allow a worker to drain requests and relaunch before giving up on its lease.
+const RENEW_WINDOW: Duration = Duration::from_secs(25);
+const RENEW_RETRY: Duration = Duration::from_millis(500);
+
+/// Synchronizes while keeping the worker's reservation alive. A brief worker
+/// outage is retried on the same reservation before it can stop the transfer.
 pub async fn sync_workspace(
     context: &Context,
     transport: &Transport,
@@ -48,17 +52,28 @@ pub async fn sync_workspace(
 }
 
 async fn renew(context: &Context, transport: &Transport, record: &Record) -> Result<()> {
-    let renewed: Record = transport
-        .fetch(context, Method::POST, "/jobs", Some(&record.request))
-        .await
-        .map_err(|error| error.context("renew source-sync reservation"))?;
-    if renewed.state != PREPARED {
-        return Err(Error::new(format!(
-            "source-sync reservation is {}",
-            renewed.state
-        )));
+    let context = context.timeout(RENEW_WINDOW);
+    loop {
+        let result: Result<Record> = transport
+            .fetch(&context, Method::POST, "/jobs", Some(&record.request))
+            .await;
+        match result {
+            Ok(renewed) if renewed.state == PREPARED => return Ok(()),
+            Ok(renewed) => {
+                return Err(Error::new(format!(
+                    "source-sync reservation is {}",
+                    renewed.state
+                )));
+            }
+            Err(error) => {
+                if error.api_status().is_some()
+                    || context.run(tokio::time::sleep(RENEW_RETRY)).await.is_err()
+                {
+                    return Err(error.context("renew source-sync reservation"));
+                }
+            }
+        }
     }
-    Ok(())
 }
 
 /// Binds a transfer to its reserved workspace, holding a native lock even if

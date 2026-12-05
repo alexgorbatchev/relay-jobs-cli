@@ -914,17 +914,22 @@ fn a_transfer_outlives_its_expired_reservation() {
 
 #[test]
 fn reservations_renew_while_synchronizing() {
-    for mode in ["renew", "unavailable", "canceled", "lost"] {
+    for mode in ["renew", "reconnect", "unavailable", "canceled", "lost"] {
         let worker = test_worker(1);
         let source = Source::new();
         let request = source.request(&["true"]);
         let record = worker.prepare(&request).unwrap();
         let handler = relay_jobs::job::worker::handler(&worker);
-        let calls = AtomicUsize::new(0);
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let endpoint_calls = calls.clone();
         let endpoint = Endpoint::new(std::sync::Arc::new(move |request| {
             use relay_jobs::job::server::Response;
-            let call = calls.fetch_add(1, Ordering::SeqCst);
+            let call = endpoint_calls.fetch_add(1, Ordering::SeqCst);
             match mode {
+                "reconnect" if call == 1 => Response {
+                    hang_up: true,
+                    ..Response::json(&())
+                },
                 "unavailable" => Response::failure(503, "worker unavailable"),
                 "canceled" => Response::json(&Record {
                     state: "canceled".into(),
@@ -937,10 +942,15 @@ fn reservations_renew_while_synchronizing() {
         }));
         let mut config = worker_config("w", &endpoint.socket_text(), &[]);
         config.labels.clear();
-        let search = if mode == "lost" {
+        let search = if matches!(mode, "lost" | "reconnect") {
             let tools = worker.dir.path().join("slow");
             fs::create_dir(&tools).unwrap();
-            write_tool(&tools.join("rsync"), "#!/bin/sh\nexec sleep 60\n");
+            let script = if mode == "lost" {
+                "#!/bin/sh\nexec sleep 60\n".into()
+            } else {
+                format!("#!/bin/sh\nsleep 1\nexec '{}' \"$@\"\n", worker.rsync)
+            };
+            write_tool(&tools.join("rsync"), &script);
             prepend(&tools, &worker.search)
         } else {
             worker.search.clone()
@@ -954,10 +964,13 @@ fn reservations_renew_while_synchronizing() {
             Duration::from_millis(1),
         ));
         assert!(started.elapsed() < Duration::from_secs(30));
-        if mode == "renew" {
+        if matches!(mode, "renew" | "reconnect") {
             result.unwrap();
             let renewed = worker.store.get(&request.id).unwrap();
             assert!(renewed.lease_until > record.lease_until);
+            if mode == "reconnect" {
+                assert!(calls.load(Ordering::SeqCst) > 2);
+            }
         } else {
             let error = result.unwrap_err();
             assert!(error.message().contains("reservation"), "{error}");
