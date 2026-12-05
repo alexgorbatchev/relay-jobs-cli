@@ -104,9 +104,15 @@ fn jobs_run_with_exact_output_and_status() {
     }
     let cluster = Cluster::new(2);
     let source = cluster.source();
+    let native = std::env::consts::OS;
+    let other = if cfg!(target_os = "linux") {
+        "macos"
+    } else {
+        "linux"
+    };
     fs::write(
         cluster.source.path().join("relay-jobs.toml"),
-        "[jobs.example]\ncommand = [\"sh\", \"-c\", \"printf '%s' \\\"$VALUE\\\"; printf err >&2; exit 37\"]\n",
+        format!("[jobs.example]\nplatform = \"{native}\"\ncommand = [\"sh\", \"-c\", \"printf '%s' \\\"$VALUE\\\"; printf err >&2; exit 37\"]\n"),
     )
     .unwrap();
     let run = cluster.run(&[
@@ -135,6 +141,23 @@ fn jobs_run_with_exact_output_and_status() {
     let stored = cluster.coordinator.store.get(&id).unwrap();
     assert_eq!(stored.request.spec.labels, ["linux"]);
     assert_eq!(stored.request.spec.exclude, ["cache/"]);
+    assert_eq!(stored.request.spec.platform.as_deref(), Some(native));
+    let mismatch = cluster.run(&[
+        "job",
+        "run",
+        "example",
+        "--source",
+        source,
+        "--quiet",
+        "--platform",
+        other,
+    ]);
+    assert_run(
+        &mismatch,
+        125,
+        "",
+        &format!("no reachable worker reports platform {other} and local fallback is disabled\n"),
+    );
 
     let status = cluster.run(&["job", "status", &id]);
     let receipt: Value = serde_json::from_slice(&status.stdout).unwrap();
@@ -150,6 +173,8 @@ fn jobs_run_with_exact_output_and_status() {
         "--source",
         source,
         "--quiet",
+        "--platform",
+        native,
         "--",
         "sh",
         "-c",
@@ -171,21 +196,23 @@ fn jobs_run_with_exact_output_and_status() {
     assert_run(
         &cluster.run(&["worker", "list"]),
         0,
-        "[{\"name\":\"test\",\"health\":{\"protocol\":1,\"busy\":1,\"slots\":2,\"warm\":false}}]\n",
+        &format!(
+            "[{{\"name\":\"test\",\"health\":{{\"protocol\":1,\"busy\":1,\"slots\":2,\"warm\":false,\"platform\":\"{native}\"}}}}]\n"
+        ),
         "",
     );
     let canceled = cluster.run(&["job", "cancel", &detached]);
     assert_eq!(code(&canceled), 0);
     assert!(out(&canceled).contains("\"state\":\"canceled\""));
 
-    // The fourth job is the newest.
+    // The quick job is the newest.
     let quick = cluster.run(&["job", "exec", "--source", source, "--quiet", "--", "true"]);
     assert_run(&quick, 0, "", "");
     let list = cluster.run(&["job", "list"]);
     let list: Vec<Value> = serde_json::from_slice(&list.stdout).unwrap();
-    assert_eq!(list.len(), 4);
+    assert_eq!(list.len(), 5);
     assert_eq!(list[0]["state"], "succeeded");
-    assert_eq!(list[3]["id"], id);
+    assert_eq!(list.last().unwrap()["id"], id);
     // Infrastructure failures end with their message and status.
     let refused = cluster.run(&[
         "job",

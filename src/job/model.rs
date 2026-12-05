@@ -32,6 +32,7 @@ pub const CANCELED_EXIT: i32 = 130;
 pub const INFRASTRUCTURE_EXIT: i32 = 125;
 
 pub const PROTOCOL: i64 = 1;
+pub(crate) const PLATFORMS: [&str; 2] = ["linux", "macos"];
 pub const POLL_INTERVAL: Duration = Duration::from_millis(25);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const WORKER_TIMEOUT: Duration = Duration::from_secs(1);
@@ -114,6 +115,8 @@ pub struct Spec {
     pub workers: Vec<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub unavailable: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
 }
 
 const STRINGS: Shape = Shape::List(&Shape::Leaf);
@@ -128,7 +131,14 @@ impl Spec {
         ("labels", STRINGS),
         ("workers", STRINGS),
         ("unavailable", Shape::Leaf),
+        ("platform", Shape::Leaf),
     ]);
+
+    pub(super) fn matches_platform(&self, platform: &str) -> bool {
+        self.platform
+            .as_deref()
+            .is_none_or(|required| required == platform)
+    }
 }
 
 /// Receipts store a command that was never set as null.
@@ -177,6 +187,13 @@ impl Request {
         }
         if !["", "fail", "local"].contains(&spec.unavailable.as_str()) {
             return Err(Error::new("unavailable must be fail or local"));
+        }
+        if !spec
+            .platform
+            .as_deref()
+            .is_none_or(|p| PLATFORMS.contains(&p))
+        {
+            return Err(Error::new("platform must be linux or macos"));
         }
         for (key, value) in &spec.env {
             if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {
@@ -282,6 +299,8 @@ pub struct Health {
     pub busy: i64,
     pub slots: i64,
     pub warm: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub platform: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_percent: Option<u8>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -294,6 +313,7 @@ impl Shaped for Health {
         ("busy", Shape::Leaf),
         ("slots", Shape::Leaf),
         ("warm", Shape::Leaf),
+        ("platform", Shape::Leaf),
         ("cpu_percent", Shape::Leaf),
         ("missing", STRINGS),
     ]);
@@ -356,7 +376,7 @@ mod tests {
     fn invalid_requests_are_rejected_with_their_reason() {
         request().validate().unwrap();
         type Change = fn(&mut Request);
-        let cases: [(&str, Change); 12] = [
+        let cases: [(&str, Change); 14] = [
             ("invalid job ID", |r| r.id = "../bad".into()),
             ("invalid job ID", |r| r.id = "A".repeat(32)),
             ("absolute source and nonempty command required", |r| {
@@ -377,6 +397,12 @@ mod tests {
             }),
             ("unavailable must be fail or local", |r| {
                 r.spec.unavailable = "always".into();
+            }),
+            ("platform must be linux or macos", |r| {
+                r.spec.platform = Some("windows".into());
+            }),
+            ("platform must be linux or macos", |r| {
+                r.spec.platform = Some(String::new());
             }),
             ("invalid environment entry", |r| {
                 r.spec.env.insert("A=B".into(), "x".into());

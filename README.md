@@ -3,7 +3,7 @@
 # What It Does
 
 - **Reuse remote workspaces:** Synchronize dirty and untracked source, deletions, and file modes while preserving configured dependency directories.
-- **Schedule across workers:** Match by worker name, operating-system label, and required tools. Prefer lower CPU use among workers with free slots.
+- **Schedule across workers:** Match by operating system, worker name, labels, and required tools. Prefer lower CPU use among workers with free slots.
 - **Recover execution:** Reconnect after a lost reply or daemon restart using the same worker and job ID.
 - **Inspect jobs:** List durable receipts and read elapsed duration, state, worker, and exit status.
 - **Configure with TOML:** Define workers and service settings in user configuration, and reusable commands in project configuration.
@@ -101,7 +101,7 @@ Start the coordinator in one terminal with `relay-jobs coordinator serve`, or in
 
 ```sh
 relay-jobs worker list
-relay-jobs job exec --workers linux -- printf 'remote hello\n'
+relay-jobs job exec --platform linux -- printf 'remote hello\n'
 relay-jobs job list
 ```
 
@@ -117,7 +117,7 @@ Define a project `relay-jobs.toml`:
 ```toml
 [jobs.test]
 command = ["just", "test-local"]
-workers = ["linux"]
+platform = "linux"
 requires = ["just"]
 exclude = ["node_modules/", ".venv/", "bin/", ".tmp/"]
 unavailable = "fail"
@@ -185,6 +185,7 @@ Set `[coordinator] worker_timeout = "1s"` in user TOML to configure the availabi
 | `--detach` | — | `false` | Submit without following output |
 | `--quiet` | — | `false` | Omit the generated ID prefix on stderr |
 | `--workers <names>` | — | `[]` | Comma-separated eligible worker names |
+| `--platform <os>` | — | Named job setting or any platform | Require `linux` or `macos`, including for local fallback |
 | `--exclude <patterns>` | — | `[]` | Rsync exclusions protected from deletion |
 | `--requires <tools>` | — | `[]` | Required worker executables |
 | `--labels <labels>` | — | `[]` | Required worker labels |
@@ -240,7 +241,9 @@ socket = "coordinator.sock"
 
 Those relative paths resolve beside the config file. A custom state path also determines the default socket when `paths.socket` and `--socket` are absent. Use distinct files or overrides when hosting a worker and coordinator on the same machine.
 
-Retention uses duration strings such as `24h`, `30m`, or `1h30m`, with the units `h`, `m`, `s`, `ms`, `us`, and `ns`; there is no day unit. Periods must be nonnegative; interval must be positive. Named project jobs support `command`, `cwd`, `env`, `exclude`, `requires`, `workers`, `labels`, and `unavailable`. `cwd` must stay inside the source directory. CLI overrides replace the corresponding project settings.
+Retention uses duration strings such as `24h`, `30m`, or `1h30m`, with the units `h`, `m`, `s`, `ms`, `us`, and `ns`; there is no day unit. Periods must be nonnegative; interval must be positive. Named project jobs support `command`, `cwd`, `env`, `exclude`, `requires`, `workers`, `labels`, `platform`, and `unavailable`. `cwd` must stay inside the source directory. CLI overrides replace the corresponding project settings.
+
+For a platform-specific job, the coordinator considers only workers that report the requested OS and satisfy the other job filters. Workers without platform reporting remain eligible for unrestricted jobs. If no worker on the requested platform is reachable, `--unavailable local` can run the job only when the coordinator uses that platform. The CLI, coordinator, and eligible workers must support platform selection to use it. Agent-mode worker listings include `health.platform` when the worker reports it.
 
 # Recovery
 

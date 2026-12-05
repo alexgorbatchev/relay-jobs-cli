@@ -123,6 +123,9 @@ fn offline_jobs_fail_or_fall_back_as_asked() {
         let source = Source::new();
         let mut request = source.request(&["printf", "fallback"]);
         request.spec.unavailable = policy.into();
+        if policy == "local" {
+            request.spec.platform = Some(std::env::consts::OS.into());
+        }
         block_on(offline.submit(&offline.context, &request)).unwrap();
         let record = wait(|| offline.store.get(&request.id), &[want]);
         if policy == "local" {
@@ -672,6 +675,71 @@ fn labels_and_names_restrict_workers() {
     assert!(eligible(&worker, &spec(&["worker"], &["linux"])));
     assert!(!eligible(&worker, &spec(&["other"], &[])));
     assert!(!eligible(&worker, &spec(&[], &["linux", "unmatched"])));
+}
+
+#[test]
+fn only_workers_reporting_the_required_platform_are_eligible() {
+    let endpoints: Vec<_> = [
+        ("linux", "linux", 1),
+        ("macos", "macos", 1),
+        ("older", "", 0),
+    ]
+    .into_iter()
+    .map(|(name, platform, busy)| {
+        let health = Health {
+            protocol: PROTOCOL,
+            platform: platform.into(),
+            slots: 1,
+            busy,
+            ..Health::default()
+        };
+        (name, Endpoint::new(slow(Duration::ZERO, health)))
+    })
+    .collect();
+    let dir = scratch();
+    let coordinator = coordinator(
+        &dir.path().join("state"),
+        endpoints
+            .iter()
+            .map(|(name, api)| worker_config(name, &api.socket_text(), &[]))
+            .collect(),
+    );
+    let source = Source::new();
+    let mut record = Record {
+        request: source.request(&["true"]),
+        ..Record::default()
+    };
+    let (options, busy) =
+        block_on(coordinator.candidates(&background(), &record, &mut Seen::default())).unwrap();
+    assert!(busy);
+    assert_eq!(options.len(), 1);
+    assert_eq!(options[0].transport.config.name, "older");
+    let other = if cfg!(target_os = "linux") {
+        "macos"
+    } else {
+        "linux"
+    };
+    record.request.spec.platform = Some(other.into());
+    let (options, busy) =
+        block_on(coordinator.candidates(&background(), &record, &mut Seen::default())).unwrap();
+    assert!(options.is_empty() && busy);
+    // The full worker on the other OS and the unverified older worker cannot
+    // keep the job queued. Local execution must also match.
+    record.request.spec.workers = endpoints
+        .iter()
+        .filter(|(name, _)| *name != other)
+        .map(|(name, _)| (*name).into())
+        .collect();
+    record.request.spec.unavailable = "local".into();
+    let error =
+        block_on(coordinator.assign(&background(), &mut record, &mut Seen::default())).unwrap_err();
+    assert_eq!(
+        error.message(),
+        format!(
+            "no reachable worker reports platform {other}, and local fallback runs on {}",
+            std::env::consts::OS
+        )
+    );
 }
 
 /// Collects output as a monitor does, which repeats a request that timed out.

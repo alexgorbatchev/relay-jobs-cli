@@ -3,7 +3,7 @@
 # Set AGENT=1 for JSON receipts and listings; duration includes queueing and sync.
 [jobs.test]
 command = ["just", "test-local"]
-workers = ["linux"]
+platform = "linux"
 requires = ["just"]
 unavailable = "fail"
 exclude = ["node_modules/", ".venv/", "bin/", ".tmp/", "__pycache__/"]

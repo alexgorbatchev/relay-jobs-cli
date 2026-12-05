@@ -47,6 +47,35 @@ fn starting(worker: &Worker, request: &Request) -> Record {
 }
 
 #[test]
+fn a_reservation_requires_the_workers_actual_platform() {
+    let worker = test_worker(1);
+    let source = Source::new();
+    let mut request = source.request(&["true"]);
+    let native = std::env::consts::OS;
+    let other = if cfg!(target_os = "linux") {
+        "macos"
+    } else {
+        "linux"
+    };
+    request.spec.platform = Some(other.into());
+    let error = worker.prepare(&request).unwrap_err();
+    assert_eq!(error.api_status(), Some(400));
+    assert_eq!(
+        error.message(),
+        format!("job requires platform {other}; this worker runs on {native}")
+    );
+    assert!(
+        worker
+            .store
+            .get(&request.id)
+            .unwrap_err()
+            .is(Kind::NotFound)
+    );
+    request.spec.platform = Some(native.into());
+    assert_eq!(worker.prepare(&request).unwrap().request, request);
+}
+
+#[test]
 fn reservations_are_exclusive_and_repeatable() {
     let worker = test_worker(2);
     let (first, second, third) = (Source::new(), Source::new(), Source::new());

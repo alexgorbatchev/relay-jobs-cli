@@ -4,7 +4,7 @@ use crate::{
     duration::Span,
     job::{
         config::Retention,
-        model::{Role, WORKER_TIMEOUT, default_paths},
+        model::{PLATFORMS, Role, WORKER_TIMEOUT, default_paths},
     },
     paths,
 };
@@ -150,12 +150,18 @@ fn operands(name: &'static str, help: &'static str) -> Arg {
 fn submission(name: &'static str, about: &'static str, named: bool) -> Command {
     let mut command = listed(name).about(about);
     let mut unavailable = "No reachable worker: fail or local".to_owned();
+    let mut platform = "Required OS for workers and local fallback.".to_owned();
     if named {
         unavailable.push_str("; default from the job's unavailable field when set");
-        command = command.arg(operand("name", "Job in relay-jobs.toml")).arg(
-            text("project", "Project job file relative to source").default_value("relay-jobs.toml"),
-        );
+        platform.push_str(" Defaults to the job's platform field. Any OS if neither is set.");
+        command = command
+            .arg(operand("name", "Job name in the project file"))
+            .arg(
+                text("project", "Project job file relative to source")
+                    .default_value("relay-jobs.toml"),
+            );
     } else {
+        platform.push_str(" Any OS if unset.");
         command = command
             .override_usage("relay-jobs job exec [OPTIONS] -- <command>...")
             .arg(operands("command", "Executable and literal arguments after --").last(true));
@@ -167,6 +173,7 @@ fn submission(name: &'static str, about: &'static str, named: bool) -> Command {
         .arg(flag("detach", "Submit without following output"))
         .arg(flag("quiet", "Keep stderr free of the job ID prefix"))
         .arg(list("workers", "Eligible worker names"))
+        .arg(text("platform", platform).value_parser(PLATFORMS))
         .arg(list(
             "exclude",
             "Source patterns to exclude and preserve remotely",

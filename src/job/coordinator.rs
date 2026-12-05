@@ -43,7 +43,7 @@ pub struct Coordinator {
     idle: Condvar,
 }
 
-/// Workers that already accepted a waiting job's required tools. Only their
+/// Workers that match a waiting job's platform and required tools. Only their
 /// occupancy keeps it waiting.
 #[derive(Default)]
 pub struct Seen(HashSet<String>);
@@ -281,6 +281,7 @@ impl Coordinator {
         let mut available = Vec::new();
         let mut misconfigured = Vec::new();
         let mut busy = false;
+        let spec = &record.request.spec;
         for (transport, probe) in eligible.into_iter().zip(probes) {
             let name = &transport.config.name;
             match probe {
@@ -291,6 +292,7 @@ impl Coordinator {
                     misconfigured.push(error.message().to_owned());
                 }
                 Err(_) => {}
+                Ok(Some(health)) if !spec.matches_platform(&health.platform) => {}
                 Ok(Some(health)) if !health.missing.is_empty() => {
                     misconfigured.push(format!(
                         "{name} missing tools: {}",
@@ -406,6 +408,11 @@ impl Coordinator {
         if record.request.spec.unavailable == "local" {
             return self.assign_local(context, record).await;
         }
+        if let Some(platform) = &record.request.spec.platform {
+            return Err(Error::new(format!(
+                "no reachable worker reports platform {platform} and local fallback is disabled"
+            )));
+        }
         Err(Error::new(
             "no reachable worker; local fallback is disabled",
         ))
@@ -414,6 +421,14 @@ impl Coordinator {
     async fn assign_local(self: &Arc<Self>, context: &Context, record: &mut Record) -> Result<()> {
         // Probes that were interrupted say nothing about the workers.
         context.check()?;
+        let native = std::env::consts::OS;
+        if let Some(platform) = &record.request.spec.platform
+            && platform != native
+        {
+            return Err(Error::new(format!(
+                "no reachable worker reports platform {platform}, and local fallback runs on {native}"
+            )));
+        }
         let (local, request) = (self.local.clone(), record.request.clone());
         let prepared = match blocking(move || local.prepare(&request)).await {
             Ok(prepared) => prepared,

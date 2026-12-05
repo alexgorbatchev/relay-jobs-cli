@@ -4,7 +4,7 @@ description: Use when submitting remote commands, configuring workers, inspectin
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-22 22:15
-  last_modified: 2026-12-04 11:32
+  last_modified: 2026-12-04 21:54
   status: current
 ---
 
@@ -63,7 +63,7 @@ Optional user tables: `[paths]` accepts `state`, `cache`, `socket`; `[worker]` a
 
 Use SSH aliases with preconfigured keys and trusted host keys. An omitted `host` connects to a local worker socket, useful for additional local agents. Worker names are unique; `local` identifies fallback and is reserved. Configure multiple entries to enable scheduling. Among matching workers with free slots, Relay Jobs prefers lower 15-second average host CPU use in 10-percentage-point bands, then warm workspaces, fewer occupied slots, and worker name. If any candidate lacks a recent CPU reading, ranking starts with workspace warmth. Busy workers queue jobs. Availability probes run concurrently within `--worker-timeout`, covering connection-lock wait, SSH setup and health response. This does not limit command execution. Authentication, host-key, protocol, and missing-tool errors require configuration repair.
 
-For mixed operating systems, specify `--workers` or `--labels` on platform-dependent jobs. Without either filter, any configured worker is eligible. Exclude host-built dependencies and caches before synchronizing to another OS.
+For mixed operating systems, specify `--platform linux` or `--platform macos` on platform-dependent jobs. This requires a CLI and coordinator that support the option and workers that report their OS. Workers without platform reporting can still run jobs with no platform requirement. Agent-mode worker listings include `health.platform` when reported. Exclude host-built dependencies and caches before synchronizing to another OS.
 
 `--state` and `--cache` are local to `coordinator serve`, `worker serve`, and `service install`, not client commands. `coordinator serve` accepts:
 
@@ -126,6 +126,7 @@ Submit literal executable arguments after `--`. Generate an ID before submission
 | `--detach` | bool | false | Submit and print a receipt without following; JSON in agent mode. |
 | `--quiet` | bool | false | Omit the job ID prefix from stderr; use `--id` when retaining an ID is necessary. |
 | `--workers` | string | empty | Comma-separated eligible worker names; repeatable. |
+| `--platform` | string | any | Require `linux` or `macos` in addition to names, labels, and tools. Local fallback requires the same OS. `job run` uses the job's `platform` field unless overridden. |
 | `--exclude` | string | empty | Comma-separated rsync patterns excluded from source and protected from deletion remotely; repeatable. |
 | `--requires` | string | empty | Comma-separated required worker executables on PATH; repeatable. |
 | `--labels` | string | empty | Comma-separated required worker labels; repeatable. |
@@ -143,6 +144,7 @@ Read the named job from `relay-jobs.toml` in the source directory. Accept the sa
 [jobs.test]
 command = ["just", "test-local"]
 workers = ["build"]
+platform = "linux"
 unavailable = "local"
 exclude = ["node_modules/", ".venv/", "bin/", ".tmp/"]
 requires = ["just"]

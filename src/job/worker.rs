@@ -119,8 +119,17 @@ impl Worker {
     /// Reserves a slot and the source's workspace, or renews this ID's own
     /// reservation.
     pub fn prepare(&self, request: &Request) -> Result<Record> {
-        let mut active = self.reservations();
         request.validate()?;
+        let native = std::env::consts::OS;
+        if let Some(platform) = &request.spec.platform
+            && platform != native
+        {
+            return Err(Error::api(
+                400,
+                format!("job requires platform {platform}; this worker runs on {native}"),
+            ));
+        }
+        let mut active = self.reservations();
         match self.store.get(&request.id) {
             Ok(existing) => return self.renew(&existing, request),
             Err(error) if !error.is(Kind::NotFound) => return Err(error),
@@ -313,6 +322,7 @@ impl Worker {
         let mut health = Health {
             protocol: PROTOCOL,
             slots: self.slots,
+            platform: std::env::consts::OS.into(),
             ..Health::default()
         };
         for record in records {

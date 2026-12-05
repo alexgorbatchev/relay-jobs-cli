@@ -48,6 +48,9 @@ fn request(parsed: &Parsed, named: bool) -> Result<Request> {
     if let Some(policy) = parsed.string("unavailable") {
         spec.unavailable = policy;
     }
+    if let Some(platform) = parsed.string("platform") {
+        spec.platform = Some(platform);
+    }
     for (name, field) in [
         ("workers", &mut spec.workers),
         ("exclude", &mut spec.exclude),
