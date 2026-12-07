@@ -1,5 +1,7 @@
 //! Native remote command execution over private Unix sockets.
 
+pub mod artifacts;
+
 #[cfg_attr(target_os = "macos", path = "job/backend_macos.rs")]
 #[cfg_attr(not(target_os = "macos"), path = "job/backend_linux.rs")]
 pub mod backend;

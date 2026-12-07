@@ -31,7 +31,7 @@ pub const CANCELED_EXIT: i32 = 130;
 /// The exit code of an infrastructure failure.
 pub const INFRASTRUCTURE_EXIT: i32 = 125;
 
-pub const PROTOCOL: i64 = 1;
+pub const PROTOCOL: i64 = 2;
 pub(crate) const PLATFORMS: [&str; 2] = ["linux", "macos"];
 pub const POLL_INTERVAL: Duration = Duration::from_millis(25);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -117,6 +117,8 @@ pub struct Spec {
     pub unavailable: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<String>,
 }
 
 const STRINGS: Shape = Shape::List(&Shape::Leaf);
@@ -132,6 +134,7 @@ impl Spec {
         ("workers", STRINGS),
         ("unavailable", Shape::Leaf),
         ("platform", Shape::Leaf),
+        ("artifacts", STRINGS),
     ]);
 
     pub(super) fn matches_platform(&self, platform: &str) -> bool {
@@ -210,8 +213,30 @@ impl Request {
         {
             return Err(Error::new("invalid exclusion"));
         }
-        Ok(())
+        super::artifacts::validate_paths(&spec.artifacts)
     }
+}
+
+/// The output captured at command completion, or why it was unavailable.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Artifact {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+    pub mode: u32,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+impl Artifact {
+    pub const FIELDS: Shape = Shape::Object(&[
+        ("path", Shape::Leaf),
+        ("size", Shape::Leaf),
+        ("sha256", Shape::Leaf),
+        ("mode", Shape::Leaf),
+        ("error", Shape::Leaf),
+    ]);
 }
 
 /// A job's durable receipt, on a coordinator or a worker.
@@ -243,6 +268,8 @@ pub struct Record {
     pub logs_collected: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub logs_expired: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<Artifact>,
 }
 
 impl Shaped for Record {
@@ -264,6 +291,7 @@ impl Shaped for Record {
         ("updated", Shape::Leaf),
         ("logs_collected", Shape::Leaf),
         ("logs_expired", Shape::Leaf),
+        ("artifacts", Shape::List(&Artifact::FIELDS)),
     ]);
 }
 
@@ -284,6 +312,19 @@ impl Record {
     pub fn finish(&mut self, state: &str, exit_code: i32) {
         self.state = state.to_owned();
         self.exit_code = exit_code;
+        if self.artifacts.is_empty() {
+            self.artifacts = self
+                .request
+                .spec
+                .artifacts
+                .iter()
+                .map(|path| Artifact {
+                    path: path.clone(),
+                    error: "execution ended without capturing this artifact".into(),
+                    ..Artifact::default()
+                })
+                .collect();
+        }
     }
 }
 
@@ -352,7 +393,7 @@ pub fn workspace_key(source: &str) -> String {
     hex(&Sha256::digest(source.as_bytes())[..16])
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -376,7 +417,7 @@ mod tests {
     fn invalid_requests_are_rejected_with_their_reason() {
         request().validate().unwrap();
         type Change = fn(&mut Request);
-        let cases: [(&str, Change); 14] = [
+        let cases: &[(&str, Change)] = &[
             ("invalid job ID", |r| r.id = "../bad".into()),
             ("invalid job ID", |r| r.id = "A".repeat(32)),
             ("absolute source and nonempty command required", |r| {
@@ -413,8 +454,17 @@ mod tests {
             ("invalid exclusion", |r| {
                 r.spec.exclude = vec!["x\ny".into()]
             }),
+            ("invalid or duplicate artifact path \"../secret\"", |r| {
+                r.spec.artifacts = vec!["../secret".into()]
+            }),
+            ("invalid or duplicate artifact path \"output\"", |r| {
+                r.spec.artifacts = vec!["output".into(), "output".into()]
+            }),
+            ("artifact paths overlap at \"out/tool\"", |r| {
+                r.spec.artifacts = vec!["out/tool".into(), "out".into()]
+            }),
         ];
-        for (reason, change) in cases {
+        for &(reason, change) in cases {
             let mut changed = request();
             change(&mut changed);
             assert_eq!(changed.validate().unwrap_err().message(), reason);
@@ -483,7 +533,7 @@ mod tests {
                 error: String::new()
             })
             .unwrap(),
-            r#"{"name":"w","health":{"protocol":1,"busy":0,"slots":0,"warm":false}}"#
+            r#"{"name":"w","health":{"protocol":2,"busy":0,"slots":0,"warm":false}}"#
         );
     }
 }

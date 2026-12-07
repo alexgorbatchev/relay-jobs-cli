@@ -1,5 +1,5 @@
 # Submit: relay-jobs job run test
-# Inspect: relay-jobs job list; relay-jobs job status <id>
+# Inspect: relay-jobs job list; relay-jobs job result <id> --wait
 # Set AGENT=1 for JSON receipts and listings; duration includes queueing and sync.
 [jobs.test]
 command = ["just", "test-local"]
@@ -10,3 +10,12 @@ exclude = ["node_modules/", ".venv/", "bin/", ".tmp/", "__pycache__/"]
 
 # [jobs.test.env]
 # EXAMPLE_MODE = "test"
+
+# For a Rust project that produces my-cli:
+# relay-jobs job run build --detach
+# relay-jobs job result <id> --wait --output ./release
+# [jobs.build]
+# command = ["cargo", "build", "--release"]
+# requires = ["cargo"]
+# exclude = ["target/"]
+# artifacts = ["target/release/my-cli"]

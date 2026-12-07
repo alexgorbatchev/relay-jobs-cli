@@ -238,6 +238,18 @@ impl Rpc {
         }))
     }
 
+    pub async fn read_artifact(
+        &self,
+        context: &Context,
+        id: &str,
+        index: usize,
+        offset: u64,
+    ) -> Result<Bytes> {
+        let target = format!("/jobs/{id}/artifact?index={index}&offset={offset}");
+        self.exchange(context, Method::GET, &target, String::new())
+            .await
+    }
+
     async fn send<T, F>(
         &self,
         context: &Context,

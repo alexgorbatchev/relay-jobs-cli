@@ -177,7 +177,7 @@ impl JobReceipt {
     }
 }
 
-fn print_json<T: Serialize + ?Sized>(out: &mut Stream, value: &T) -> Result<()> {
+pub(super) fn print_json<T: Serialize + ?Sized>(out: &mut Stream, value: &T) -> Result<()> {
     out.print(&(json::encode(value)? + "\n"))
 }
 
@@ -358,7 +358,7 @@ mod tests {
             WorkerReceipt {
                 name: "linux".into(),
                 health: Health {
-                    protocol: 1,
+                    protocol: PROTOCOL,
                     slots: 2,
                     busy: 1,
                     warm: true,
@@ -379,7 +379,7 @@ mod tests {
             "┌────────┬──────────┬───────┬──────┬───────────────┬────────────────────────────────────────┐\n\
              │ WORKER │ PROTOCOL │ SLOTS │ WARM │ MISSING TOOLS │ STATUS                                 │\n\
              ├────────┼──────────┼───────┼──────┼───────────────┼────────────────────────────────────────┤\n\
-             │ linux  │ 1        │ 1/2   │ —    │ go, rsync     │ unavailable                            │\n\
+             │ linux  │ 2        │ 1/2   │ —    │ go, rsync     │ unavailable                            │\n\
              │ macos  │ —        │ —     │ —    │ —             │ unreachable: context deadline exceeded │\n\
              └────────┴──────────┴───────┴──────┴───────────────┴────────────────────────────────────────┘\n"
         );

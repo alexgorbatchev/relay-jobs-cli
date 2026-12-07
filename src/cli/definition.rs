@@ -72,7 +72,7 @@ fn retention() -> [Arg; 3] {
         span(
             "log-retention",
             defaults.logs,
-            "Keep completed job logs for this long; 0 disables expiry; default from [retention] logs when set",
+            "Keep completed job logs and artifacts for this long; 0 disables expiry; default from [retention] logs when set",
         ),
         span(
             "workspace-retention",
@@ -194,6 +194,13 @@ fn job_commands() -> Command {
         .subcommand(submission("run", "Run a configured project job", true))
         .subcommand(listed("list").about("List durable job receipts, newest first"))
         .subcommand(listed("status").about("Read durable job status").arg(id()))
+        .subcommand(
+            listed("result")
+                .about("Inspect a job result and optionally download artifacts")
+                .arg(id())
+                .arg(flag("wait", "Wait for execution and artifact collection"))
+                .arg(text("output", "Download artifacts to this local directory")),
+        )
         .subcommand(
             listed("logs")
                 .about("Read a job's original output")

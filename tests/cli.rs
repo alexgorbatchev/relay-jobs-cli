@@ -163,6 +163,10 @@ fn jobs_run_with_exact_output_and_status() {
     let receipt: Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(receipt["state"], "failed");
     assert_eq!(receipt["exit_code"], 37);
+    let result = cluster.run(&["job", "result", &id, "--wait"]);
+    assert_eq!(code(&result), 37);
+    let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(receipt["artifacts"], serde_json::json!([]));
     assert_run(&cluster.run(&["job", "logs", &id]), 0, "byte exact", "err");
     let follow = cluster.run(&["job", "logs", &id, "--follow"]);
     assert_run(&follow, 37, "byte exact", "err");
@@ -193,11 +197,22 @@ fn jobs_run_with_exact_output_and_status() {
     let receipt: Value = serde_json::from_slice(&submitted.stdout).unwrap();
     assert_eq!(receipt["id"], detached);
     wait(|| cluster.coordinator.store.get(&detached), &["running"]);
+    let output = cluster.source.path().join("download");
+    let result = cluster.run(&[
+        "job",
+        "result",
+        &detached,
+        "--output",
+        output.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&result), 1);
+    assert!(err(&result).contains("job is still active; use --wait"));
+    assert!(!output.exists());
     assert_run(
         &cluster.run(&["worker", "list"]),
         0,
         &format!(
-            "[{{\"name\":\"test\",\"health\":{{\"protocol\":1,\"busy\":1,\"slots\":2,\"warm\":false,\"platform\":\"{native}\"}}}}]\n"
+            "[{{\"name\":\"test\",\"health\":{{\"protocol\":2,\"busy\":1,\"slots\":2,\"warm\":false,\"platform\":\"{native}\"}}}}]\n"
         ),
         "",
     );
@@ -511,7 +526,7 @@ fn worker_listings_use_tables_or_json() {
     let cli = Cli::new();
     let home = cli.home.path().display().to_string();
     let workers = json!([
-        {"name": "build", "health": {"protocol": 1, "busy": 1, "slots": 2, "warm": true, "missing": [format!("{home}/go")]}},
+        {"name": "build", "health": {"protocol": 2, "busy": 1, "slots": 2, "warm": true, "missing": [format!("{home}/go")]}},
         {"name": "offline", "health": {}, "error": format!("open {home}/socket"), "future": true},
     ]);
     let api = Endpoint::new(replying(200, workers));
@@ -520,7 +535,7 @@ fn worker_listings_use_tables_or_json() {
     let table = out(&cli.run(&args));
     for line in [
         "│ WORKER  │ PROTOCOL │ SLOTS │ WARM │ MISSING TOOLS │ STATUS                     │",
-        "│ build   │ 1        │ 1/2   │ —    │ ~/go          │ unavailable                │",
+        "│ build   │ 2        │ 1/2   │ —    │ ~/go          │ unavailable                │",
         "│ offline │ —        │ —     │ —    │ —             │ unreachable: open ~/socket │",
     ] {
         assert!(table.lines().any(|printed| printed == line), "{table}");
@@ -528,7 +543,7 @@ fn worker_listings_use_tables_or_json() {
     let agent = out(&cli.agent(&args));
     assert_eq!(
         agent,
-        "[{\"name\":\"build\",\"health\":{\"protocol\":1,\"busy\":1,\"slots\":2,\"warm\":true,\"missing\":[\"~/go\"]}},{\"name\":\"offline\",\"health\":{\"protocol\":0,\"busy\":0,\"slots\":0,\"warm\":false},\"error\":\"open ~/socket\"}]\n"
+        "[{\"name\":\"build\",\"health\":{\"protocol\":2,\"busy\":1,\"slots\":2,\"warm\":true,\"missing\":[\"~/go\"]}},{\"name\":\"offline\",\"health\":{\"protocol\":0,\"busy\":0,\"slots\":0,\"warm\":false},\"error\":\"open ~/socket\"}]\n"
     );
     let empty = Endpoint::new(replying(200, json!(null)));
     let socket = empty.socket_text();
@@ -1011,7 +1026,7 @@ fn full_worker(socket: &Path) {
             std::thread::spawn(move || {
                 // A probe that ended early needs no answer.
                 let _ = stream.read(&mut [0; 4096]);
-                let body = r#"{"protocol":1,"busy":1,"slots":1,"warm":false}"#;
+                let body = r#"{"protocol":2,"busy":1,"slots":1,"warm":false}"#;
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
@@ -1373,4 +1388,207 @@ fn configured_paths_have_one_spelling() {
         "{}",
         out(&help)
     );
+}
+
+#[test]
+fn detached_result_downloads_binary_artifacts_by_job_id() {
+    if !native_manager() {
+        return;
+    }
+    let cluster = Cluster::new(1);
+    let destination = scratch();
+    let output = destination.path().to_str().unwrap();
+    let project = cluster.source.path().join("relay-jobs.toml");
+    fs::write(&project, r#"
+[jobs.build]
+command = ["sh", "-c", "mkdir -p package; dd if=/dev/zero of=package/tool bs=1048576 count=9 2>/dev/null; printf tail >> package/tool; chmod 755 package/tool; touch empty; printf built"]
+artifacts = ["package/tool", "empty"]
+[jobs.test]
+command = ["sh", "-c", "printf report > junit.xml; ln -s /etc/passwd link; exit 37"]
+artifacts = ["junit.xml", "missing", "link"]
+"#).unwrap();
+
+    let submit = |name, id| {
+        cluster.run(&[
+            "job",
+            "run",
+            name,
+            "--id",
+            id,
+            "--detach",
+            "--source",
+            cluster.source(),
+        ])
+    };
+    let id = new_id();
+    assert_eq!(code(&submit("build", &id)), 0);
+    let download = ["job", "result", &id, "--wait", "--output", output];
+    let completed = cluster.run(&download);
+    assert_eq!(code(&completed), 0, "{completed:?}");
+    let result: Value = serde_json::from_slice(&completed.stdout).unwrap();
+    assert_eq!(result["state"], "succeeded");
+    assert_eq!(result["artifacts"][0]["state"], "available");
+    assert_eq!(result["artifacts"][0]["mode"], 0o755);
+    assert_eq!(result["artifacts"][0]["size"], 9 * 1048576 + 4);
+    assert_eq!(result["artifacts"][0]["sha256"].as_str().unwrap().len(), 64);
+    let executable = destination.path().join("package/tool");
+    let contents = fs::read(&executable).unwrap();
+    assert_eq!(contents.len(), 9 * 1048576 + 4);
+    assert!(contents[..contents.len() - 4].iter().all(|byte| *byte == 0));
+    assert!(contents.ends_with(b"tail"));
+    assert_eq!(fs::metadata(&executable).unwrap().mode() & 0o777, 0o755);
+    assert_eq!(fs::read(destination.path().join("empty")).unwrap(), b"");
+    assert_run(&cluster.run(&["job", "logs", &id]), 0, "built", "");
+    // The workspace can change after the result was collected.
+    let workspace = cluster.coordinator.store.get(&id).unwrap().workspace;
+    fs::remove_file(Path::new(&workspace).join("package/tool")).unwrap();
+    assert_eq!(code(&cluster.run(&download)), 0);
+    fs::remove_file(&executable).unwrap();
+    assert_eq!(code(&cluster.run(&download)), 0);
+    assert_eq!(fs::read(&executable).unwrap(), contents);
+    fs::write(&executable, b"existing").unwrap();
+    let collision = cluster.run(&download);
+    assert_eq!(code(&collision), 1);
+    assert!(err(&collision).contains("already exists"));
+    assert_eq!(fs::read(&executable).unwrap(), b"existing");
+    let future = Timestamp::utc().plus(Span::from_hours(1));
+    assert!(
+        cluster
+            .coordinator
+            .store
+            .expire_logs(&id, future, Span::from_secs(1), false)
+            .unwrap()
+    );
+    let expired = cluster.run(&download);
+    assert_eq!(code(&expired), 1);
+    assert!(out(&expired).contains(r#""state":"expired""#));
+    assert!(err(&expired).contains("artifacts expired"));
+    assert!(!cluster.coordinator.store.path(&id, "artifacts").exists());
+
+    let id = new_id();
+    assert_eq!(code(&submit("test", &id)), 0);
+    let receipt = cluster.run(&["job", "result", &id, "--wait"]);
+    assert_eq!(code(&receipt), 37, "{receipt:?}");
+    let result: Value = serde_json::from_slice(&receipt.stdout).unwrap();
+    assert_eq!(result["state"], "failed");
+    assert_eq!(result["artifacts"][0]["state"], "available");
+    assert_eq!(result["artifacts"][1]["state"], "unavailable");
+    assert_eq!(result["artifacts"][2]["state"], "unavailable");
+    let fetch = cluster.run(&["job", "result", &id, "--output", output]);
+    assert_eq!(code(&fetch), 1);
+    assert!(err(&fetch).contains("artifacts unavailable: missing, link"));
+    assert_eq!(
+        fs::read(destination.path().join("junit.xml")).unwrap(),
+        b"report"
+    );
+}
+
+#[test]
+fn local_artifacts_are_collected_without_modifying_the_source() {
+    if !native_manager() {
+        return;
+    }
+    let source = Source::new();
+    let cli = Cli::new();
+    let state = scratch();
+    let coordinator = coordinator(
+        state.path(),
+        vec![worker_config("down", "/missing/socket", &[])],
+    );
+    let endpoint = Endpoint::service(coordinator::handler(&coordinator, &coordinator.context));
+    let socket = endpoint.socket_text();
+    let id = new_id();
+    fs::write(
+        source.path().join("relay-jobs.toml"),
+        r#"
+[jobs.build]
+command = ["sh", "-c", "printf binary > tool"]
+unavailable = "local"
+artifacts = ["tool"]
+"#,
+    )
+    .unwrap();
+    let run = cli.run(&[
+        "--socket",
+        &socket,
+        "job",
+        "run",
+        "build",
+        "--id",
+        &id,
+        "--source",
+        source.path().to_str().unwrap(),
+    ]);
+    assert_eq!(code(&run), 0, "{run:?}");
+    let receipt = coordinator.store.get(&id).unwrap();
+    assert_eq!(receipt.worker, "local");
+    assert_eq!(fs::read(source.path().join("tool")).unwrap(), b"binary");
+    let output = cli.path("release");
+    let fetch = cli.run(&[
+        "--socket",
+        &socket,
+        "job",
+        "result",
+        &id,
+        "--output",
+        output.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&fetch), 0, "{fetch:?}");
+    assert!(out(&fetch).contains("tool  available (6 bytes)"));
+    assert_eq!(fs::read(output.join("tool")).unwrap(), b"binary");
+}
+
+#[test]
+fn result_download_leaves_no_file_when_bytes_fail_verification() {
+    use relay_jobs::job::model::Artifact;
+
+    let cli = Cli::new();
+    let id = new_id();
+    let mut record = Source::new().request(&["true"]);
+    record.id = id.clone();
+    record.spec.artifacts = vec!["out/tool".into()];
+    let record = Record {
+        request: record,
+        state: "succeeded".into(),
+        artifacts: vec![Artifact {
+            path: "out/tool".into(),
+            size: 3,
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000".into(),
+            mode: 0o755,
+            ..Artifact::default()
+        }],
+        ..Record::default()
+    };
+    let endpoint = Endpoint::new(Arc::new(move |request| {
+        if request.path.ends_with("/artifact") {
+            Response {
+                body: b"bad".to_vec(),
+                ..Response::empty(200)
+            }
+        } else {
+            Response::json(&record)
+        }
+    }));
+    let output = cli.path("release");
+    let args = [
+        "--socket",
+        &endpoint.socket_text(),
+        "job",
+        "result",
+        &id,
+        "--output",
+        output.to_str().unwrap(),
+    ];
+    let run = cli.run(&args);
+    assert_eq!(code(&run), 1, "{run:?}");
+    assert!(err(&run).contains("artifact checksum mismatch"));
+    assert_eq!(fs::read_dir(output.join("out")).unwrap().count(), 0);
+    let elsewhere = cli.path("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::remove_dir(output.join("out")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, output.join("out")).unwrap();
+    let run = cli.run(&args);
+    assert_eq!(code(&run), 1);
+    assert!(err(&run).contains("artifact directory is not a regular directory"));
+    assert_eq!(fs::read_dir(elsewhere).unwrap().count(), 0);
 }

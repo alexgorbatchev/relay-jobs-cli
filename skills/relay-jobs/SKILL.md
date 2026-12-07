@@ -1,10 +1,10 @@
 ---
 name: relay-jobs
-description: Use when submitting remote commands, configuring workers, inspecting job receipts, recovering interrupted output, or installing relay-jobs user services.
+description: Use when submitting remote commands, configuring workers, retrieving job results and build artifacts, recovering interrupted output, or installing relay-jobs user services.
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-22 22:15
-  last_modified: 2026-12-05 08:26
+  last_modified: 2026-12-07 14:06
   status: current
 ---
 
@@ -21,7 +21,7 @@ Invoke without arguments for help. Global flags apply to every command:
 | `--help` | bool | false | Print command help; `-h`. |
 | `--version` | bool | false | Print raw version and newline; `-v`. |
 
-CLI flags override strict TOML user settings. Help names the TOML key that supplies each flag's default. Missing default configuration is optional except the coordinator needs workers; an explicitly selected missing config fails. Relative `[paths]` values resolve beside the config file and expand a leading `~`. CLI paths resolve from the caller's directory. The socket default follows effective state; worker serve and worker service install use separate `relay-jobs-worker` state/cache directories and `worker.sock`. Explicit paths override these defaults; keep different instances separate. Unix socket paths must fit the OS limit. Commands use current-user permissions without interactive stdin or TTY.
+Use the same protocol version on coordinator and workers. CLI flags override strict TOML user settings. Help names the TOML key that supplies each flag's default. Missing default configuration is optional except the coordinator needs workers; an explicitly selected missing config fails. Relative `[paths]` values resolve beside the config file and expand a leading `~`. CLI paths resolve from the caller's directory. The socket default follows effective state; worker serve and worker service install use separate `relay-jobs-worker` state/cache directories and `worker.sock`. Explicit paths override these defaults; keep different instances separate. Unix socket paths must fit the OS limit. Commands use current-user permissions without interactive stdin or TTY.
 
 Environment variables. Empty XDG values count as unset. Job commands never forward the client's environment; pass `--env`.
 
@@ -77,11 +77,11 @@ Configure automatic cleanup on `coordinator serve`, `worker serve`, or `service 
 
 | Flag | Type | Default | Purpose |
 | --- | --- | --- | --- |
-| `--log-retention` | duration | 168h0m0s | Expire completed-job logs after seven days; 0 disables expiry. |
+| `--log-retention` | duration | 168h0m0s | Expire completed-job logs and artifacts after seven days; 0 disables expiry. |
 | `--workspace-retention` | duration | 720h0m0s | Delete tracked worker workspaces after thirty idle days; 0 disables expiry. |
 | `--cleanup-interval` | duration | 1h0m0s | Positive interval between cleanup passes; also run at service startup. |
 
-Use durations such as `24h` or `30m`, not `7d`. Both retention periods must be nonnegative. Each remote worker owns its workspace policy; the coordinator never deletes fallback's original checkout. Worker logs remain until the coordinator acknowledges durable collection. Active or unresolved jobs and held workspace locks protect data. Keep receipts, `started` markers, and lock files indefinitely: they prevent replay of an old ID. Expired log requests fail with HTTP 410; status and same-ID replay protection remain available. Workspace removal includes preserved dependency directories, so bootstrap dependencies on the next job. Untracked directories and workspace symlinks are not removed.
+Use durations such as `24h` or `30m`, not `7d`. Both retention periods must be nonnegative. Each remote worker owns its workspace policy; the coordinator never deletes fallback's original checkout. Worker logs and artifacts remain until the coordinator acknowledges durable collection. Active or unresolved jobs and held workspace locks protect data. Keep receipts, `started` markers, and lock files indefinitely: they prevent replay of an old ID. Expired log requests fail with HTTP 410; status and same-ID replay protection remain available. Workspace removal includes preserved dependency directories, so bootstrap dependencies on the next job. Untracked directories and workspace symlinks are not removed.
 
 ## `relay-jobs worker`
 
@@ -98,7 +98,7 @@ On macOS, commands and execution supervisors have separate standard-priority nat
 | `--state` | string | `~/.local/state/relay-jobs-worker` | Durable records; `[paths] state` when set, else `$XDG_STATE_HOME/relay-jobs-worker`. |
 | `--cache` | string | `~/.cache/relay-jobs-worker` | Workspaces; `[paths] cache` when set, else `$XDG_CACHE_HOME/relay-jobs-worker`. |
 | `--slots` | int | 1 | Positive simultaneous reservation/execution limit; `[worker] slots` when set. |
-| `--log-retention` | duration | 168h0m0s | Expire completed logs after seven days; 0 disables expiry. |
+| `--log-retention` | duration | 168h0m0s | Expire completed logs and artifacts after seven days; 0 disables expiry. |
 | `--workspace-retention` | duration | 720h0m0s | Delete tracked workspaces after thirty idle days; 0 disables expiry. |
 | `--cleanup-interval` | duration | 1h0m0s | Positive interval; also clean at startup. |
 
@@ -154,6 +154,8 @@ requires = ["just"]
 | --- | --- | --- | --- |
 | `--project` | string | relay-jobs.toml | Named-job file relative to source; only accepted by job run. |
 
+Set `artifacts` to a list of regular files relative to the workspace root. The default is empty. Use literal paths without symlinks, `.` or `..` components. The worker captures each file after the command exits, including files from failed tests. Missing files appear as unavailable in the result.
+
 Additional job fields: `env` is a string map; `cwd` is a relative directory inside the synchronized workspace; `labels` and `requires` constrain scheduling. Local fallback uses the original source directory and requires its own toolchain/dependencies. Sync failures and configuration errors fail explicitly.
 
 ## `relay-jobs job list`
@@ -163,6 +165,17 @@ List the coordinator's durable receipts, newest submission first, with ID ascend
 ## `relay-jobs job status <id>`
 
 Print the coordinator's durable receipt as labeled text, or JSON in agent mode, with `id`, `state`, `worker`, `duration`, `exit_code`, optional `error`, and `logs_expired: true` after cleanup. Duration includes queueing, synchronization, and execution from coordinator submission until the terminal receipt update, or until the query for active jobs. It is a duration string rounded to milliseconds. Job list returns an array of these objects. A worker outage after submission keeps the job pending reconciliation, with an explanatory error; it is not safe to start another copy. `lost` means the execution unit disappeared without a completion receipt. Repair the worker connection and recheck before manually deciding to submit a new ID. An ID the coordinator never recorded reports `job <id> not found`.
+
+## `relay-jobs job result <id>`
+
+Print the receipt and an artifact list, in labeled text or JSON. JSON entries have `path`, `state` (`pending`, `available`, `unavailable`, or `expired`), `size`, `sha256`, and `mode` when available, or an `error` when collection failed. An undeclared artifact list is empty. Use `job logs` to replay stdout/stderr.
+
+| Flag | Type | Default | Purpose |
+| --- | --- | --- | --- |
+| `--wait` | bool | false | Wait for the command and artifact collection to finish, then return the job's exit code. Interrupting this wait leaves the job running. |
+| `--output` | string | empty | Download collected files into a local directory. Use `--wait` for a job that's still active. |
+
+Downloads preserve relative paths and file permission bits, verify SHA-256 before publishing each file, reuse identical local files, and refuse to overwrite other files. Download available files even when other declarations are unavailable. Download failures exit 1. Retry with the same job ID. Logs and artifacts share the configured log retention period. Receipts and artifact metadata persist after expiry.
 
 ## `relay-jobs job logs <id>`
 
@@ -193,7 +206,7 @@ On Linux, copy the running binary into `$XDG_DATA_HOME/relay-jobs/bin/relay-jobs
 | `--slots` | int | 1 | Positive worker concurrency limit; worker role only. |
 | `--name` | string | empty | Custom service unit name ending in `.service`; defaults to `relay-jobs-<role>.service`. |
 | `--binary` | string | empty | Binary to install; defaults to the running executable. |
-| `--log-retention` | duration | 168h0m0s | Persist completed-log lifetime in the installed service; 0 disables expiry. |
+| `--log-retention` | duration | 168h0m0s | Persist log and artifact lifetime in the installed service; 0 disables expiry. |
 | `--workspace-retention` | duration | 720h0m0s | Persist worker idle lifetime; 0 disables expiry. |
 | `--cleanup-interval` | duration | 1h0m0s | Persist a positive cleanup interval. |
 

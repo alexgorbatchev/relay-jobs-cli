@@ -676,6 +676,10 @@ async fn route(
             let id = id.to_owned();
             blocking(move || coordinator.store.serve_log(&id, &request)).await
         }
+        ["jobs", id, "artifact"] if request.method == Method::GET && !id.is_empty() => {
+            let id = id.to_owned();
+            blocking(move || coordinator.store.serve_artifact(&id, &request)).await
+        }
         ["workers"] if request.is_read() => workers(&coordinator, &request).await,
         ["jobs"] => Response::method_not_allowed("GET, HEAD, POST"),
         ["workers"] => Response::method_not_allowed("GET, HEAD"),
@@ -683,6 +687,7 @@ async fn route(
             Response::method_not_allowed("GET, HEAD")
         }
         ["jobs", id, "cancel"] if !id.is_empty() => Response::method_not_allowed("POST"),
+        ["jobs", id, "artifact"] if !id.is_empty() => Response::method_not_allowed("GET"),
         _ => Response::not_found(),
     }
 }

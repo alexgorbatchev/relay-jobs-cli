@@ -126,6 +126,7 @@ impl Store {
                 _ => {}
             }
         }
+        self.expire_artifacts(id)?;
         Ok(changed)
     }
 }

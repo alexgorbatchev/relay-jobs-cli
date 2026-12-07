@@ -140,6 +140,9 @@ impl Coordinator {
         latest.submitted = record.submitted;
         // The coordinator owns submission time; the worker creates its receipt later.
         latest.created = record.created;
+        if latest.terminal() && !self.copy_artifacts(context, &mut latest).await? {
+            return Ok(false);
+        }
         let changed = latest.state != record.state
             || latest.exit_code != record.exit_code
             || latest.error != record.error;

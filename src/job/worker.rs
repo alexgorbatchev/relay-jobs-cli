@@ -397,6 +397,9 @@ fn route(worker: &Worker, request: &server::Request) -> Response {
         ["jobs", id, "log"] if request.is_read() && !id.is_empty() => {
             worker.store.serve_log(id, request)
         }
+        ["jobs", id, "artifact"] if request.method == hyper::Method::GET && !id.is_empty() => {
+            worker.store.serve_artifact(id, request)
+        }
         ["jobs", id] if request.is_read() && !id.is_empty() => {
             Response::result(worker.status(context, id))
         }
@@ -405,6 +408,7 @@ fn route(worker: &Worker, request: &server::Request) -> Response {
         ["jobs", id] | ["jobs", id, "log"] if !id.is_empty() => {
             Response::method_not_allowed("GET, HEAD")
         }
+        ["jobs", id, "artifact"] if !id.is_empty() => Response::method_not_allowed("GET"),
         ["jobs", id, "start" | "cancel" | "collected"] if !id.is_empty() => {
             Response::method_not_allowed("POST")
         }

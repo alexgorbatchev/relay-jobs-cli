@@ -110,20 +110,23 @@ pub fn submit(session: &mut Session, parsed: &Parsed, named: bool) -> Result<()>
     follow(session, &rpc, id, true)
 }
 
-fn operand(parsed: &Parsed) -> String {
+pub(super) fn operand(parsed: &Parsed) -> String {
     parsed.operands.first().map(lossy).unwrap_or_default()
 }
 
 pub fn status(session: &mut Session, parsed: &Parsed) -> Result<()> {
     let id = operand(parsed);
     let rpc = session.rpc(parsed)?;
-    let record: Record = rpc
-        .get(&session.context, &format!("/jobs/{id}"))
+    let record = get_record(&session.context, &rpc, &id)?;
+    output::print_receipt(&mut session.out, &record)
+}
+
+pub(super) fn get_record(context: &Context, rpc: &Rpc, id: &str) -> Result<Record> {
+    rpc.get(context, &format!("/jobs/{id}"))
         .map_err(|error| match error.api_status() {
             Some(404) => Error::new(format!("job {id} not found")),
             _ => error,
-        })?;
-    output::print_receipt(&mut session.out, &record)
+        })
 }
 
 pub fn list(session: &mut Session, parsed: &Parsed) -> Result<()> {

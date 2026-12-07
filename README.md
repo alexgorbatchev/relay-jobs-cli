@@ -2,12 +2,13 @@
 
 # What It Does
 
+- **Retrieve build outputs:** Declare output files and download verified copies by job ID.
 - **Reuse remote workspaces:** Synchronize dirty and untracked source, deletions, and file modes while preserving configured dependency directories.
 - **Schedule across workers:** Match by operating system, worker name, labels, and required tools. Prefer lower CPU use among workers with free slots.
 - **Recover execution:** Reconnect after a lost reply or daemon restart using the same worker and job ID.
 - **Inspect jobs:** List durable receipts and read elapsed duration, state, worker, and exit status.
 - **Configure with TOML:** Define workers and service settings in user configuration, and reusable commands in project configuration.
-- **Retain safely:** Expire old collected logs and unused workspaces while keeping active work and duplicate-execution protection.
+- **Retain safely:** Expire collected logs and artifacts and remove unused workspaces while keeping active work and duplicate-execution protection.
 
 # How It Works
 
@@ -24,12 +25,12 @@ flowchart TB
     CLI[Your command] --> C[Coordinator: save ID<br/>and choose worker]
     C --> S[Sync changed source<br/>Reuse dependencies]
     S --> W[Worker runs command<br/>systemd or launchd]
-    W --> O[Stream and persist output<br/>Record exit status]
+    W --> O[Stream logs and collect declared files<br/>Record exit status]
     O --> ACK[Acknowledge<br/>durable collection]
   end
   subgraph retention[Independent maintenance: startup and hourly]
     TIMER[Cleanup timer] --> LOGS{Finished + 7 days old?<br/>Locks free?<br/>Worker copy acknowledged?}
-    LOGS -->|Yes| EXPIRE[Expire stdout and stderr]
+    LOGS -->|Yes| EXPIRE[Expire logs and artifacts]
     LOGS -->|No| KEEP[Keep and retry later]
     TIMER --> CACHE{Workspace idle 30 days?<br/>All jobs terminal?<br/>No execution or sync lock?}
     CACHE -->|Yes| REMOVE[Rename, then delete cached workspace]
@@ -45,8 +46,8 @@ flowchart TB
 - Among eligible workers with free slots, the coordinator prefers the lowest 15-second average host CPU usage in 10-percentage-point bands, then warm workspaces, fewer occupied slots, and worker name. Workers refresh the average about once a second and use the history available at startup. If any candidate lacks a recent CPU reading, the coordinator starts with workspace warmth. Busy eligible workers queue jobs. With all eligible workers offline, the default is an explicit failure. `--unavailable local` opts into running the original checkout before remote submission. Configuration errors, source-sync failures, and command failures never trigger fallback.
 - Command stdout/stderr stay separate original byte streams, with no cross-stream ordering guarantee. The generated job ID and CLI diagnostics go to stderr. `--quiet` omits the ID prefix. Human job receipts use labeled text and worker listings use tables; `AGENT=1` selects compact JSON receipts/listings and compact help and diagnostics. Command bytes remain unchanged. Displayed home paths use `~`; stored and subprocess paths stay absolute.
 - Exit status matches the command. Cancellation returns 130; infrastructure failure or lost execution returns 125; CLI/API errors return 1. A missing execution unit without a completion receipt is reported as lost and is not replayed.
-- State and mirrored logs live under `$XDG_STATE_HOME/relay-jobs` and workspaces under `$XDG_CACHE_HOME/relay-jobs`. Without overrides, worker agents use separate `relay-jobs-worker` directories. Bases default to `~/.local/state` and `~/.cache`.
-- Maintenance runs at startup and hourly: completed logs expire after seven days; tracked idle workspaces after thirty days. Worker logs require durable collection acknowledgment. Receipts, execution markers, and lock files stay indefinitely. Expired log requests fail explicitly with HTTP 410. Workspace deletion includes excluded dependencies inside it; bootstrap them again on the next job.
+- Receipts, mirrored logs and artifact copies live under `$XDG_STATE_HOME/relay-jobs`; workspaces live under `$XDG_CACHE_HOME/relay-jobs`. Without overrides, worker agents use separate `relay-jobs-worker` directories. Bases default to `~/.local/state` and `~/.cache`.
+- Maintenance runs at startup and hourly: completed logs and artifacts expire after seven days; tracked idle workspaces after thirty days. Worker logs and artifacts require durable collection acknowledgment. Receipts, execution markers, and lock files stay indefinitely. Expired log and artifact requests fail with HTTP 410. Workspace deletion includes excluded dependencies inside it; bootstrap them again on the next job.
 - Jobs execute with the worker account's permissions and explicitly configured job environment. They are trusted workloads, without a sandbox, TTY, or interactive stdin. Keep source files stable during sync; reads are not a filesystem snapshot.
 
 # Installation
@@ -128,6 +129,45 @@ TEST_MODE = "integration"
 
 Run `relay-jobs job run test`. The example uses a project's existing `just test-local` recipe; any executable and literal argument array is supported. Keep local commands separate from a remote wrapper to avoid recursion. Bootstrap excluded dependency directories from lockfiles with an ordinary remote job before testing.
 
+To keep an executable, declare its workspace-relative path in the project's `relay-jobs.toml`. For a Rust project with a binary named `my-cli`:
+
+```toml
+[jobs.build]
+command = ["cargo", "build", "--release"]
+requires = ["cargo"]
+exclude = ["target/"]
+artifacts = ["target/release/my-cli"]
+```
+
+```sh
+relay-jobs job run build --detach
+relay-jobs job list
+relay-jobs job result JOB_ID --wait --output ./release
+```
+
+Replace `JOB_ID` with the ID printed on submission. The executable lands at
+`./release/target/release/my-cli` with its original permission bits. Results
+remain downloadable by job ID until expiry, independent of workspace reuse.
+`relay-jobs job result JOB_ID --wait` also works for a test job, returning its
+exit code and an empty artifact list when it only writes to stdout/stderr.
+Use `relay-jobs job logs JOB_ID` to read those streams after the job finishes.
+
+To build an Apple Silicon executable on a macOS worker with the Rust target
+installed, define a job like this:
+
+```toml
+[jobs.macos-release]
+platform = "macos"
+command = ["cargo", "build", "--release", "--target", "aarch64-apple-darwin"]
+requires = ["cargo"]
+exclude = ["target/"]
+artifacts = ["target/aarch64-apple-darwin/release/my-cli"]
+```
+
+Run `relay-jobs job run macos-release --detach` and use the same result command
+to download the binary. A release job can instead declare the signed package
+its release script produces.
+
 # Options & Flags
 
 Global flags:
@@ -157,6 +197,8 @@ Environment variables:
 Help lists each command's variables. Jobs never inherit the client's environment; pass `--env`.
 
 CLI flags override TOML, and help names the TOML key that supplies each default. Missing default configuration is optional for commands that do not need a worker list; an explicitly selected missing file fails. Unknown TOML keys fail. Relative TOML paths resolve from the configuration file and expand a leading `~`; CLI paths resolve from the caller's directory.
+
+Upgrade the CLI, coordinator, and workers together for artifact support. Existing job receipts remain readable.
 
 `relay-jobs worker serve`, `relay-jobs coordinator serve`, and `relay-jobs service install`:
 
@@ -197,6 +239,19 @@ Set `[coordinator] worker_timeout = "1s"` in user TOML to configure the availabi
 | :--- | :--- | :--- | :--- |
 | `--project <file>` | — | `relay-jobs.toml` | Named-job TOML relative to source |
 
+`relay-jobs job result <id>`
+
+| Flag | Short | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--wait` | — | false | Wait for execution and collection and return the job's exit code |
+| `--output <directory>` | — | — | Download declared files, preserve relative paths and permissions, and verify checksums |
+
+If any requested artifact cannot be downloaded, `job result` exits 1 and the
+receipt still shows the job's outcome. Existing files are reused when they
+match and otherwise left in place. Interrupting `job result --wait` leaves the
+job running. Build and test failures can still return declared files such as
+JUnit reports. Use regular files within the workspace and use literal paths.
+
 `relay-jobs job logs <id>`:
 
 | Flag | Short | Default | Description |
@@ -213,7 +268,7 @@ Set `[coordinator] worker_timeout = "1s"` in user TOML to configure the availabi
 
 | Flag | Short | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--log-retention <duration>` | — | `168h0m0s` | Completed-log lifetime; `0` disables expiry |
+| `--log-retention <duration>` | — | `168h0m0s` | Completed log and artifact lifetime; `0` disables expiry |
 | `--workspace-retention <duration>` | — | `720h0m0s` | Idle workspace lifetime; `0` disables expiry |
 | `--cleanup-interval <duration>` | — | `1h0m0s` | Positive maintenance interval |
 
@@ -241,7 +296,7 @@ socket = "coordinator.sock"
 
 Those relative paths resolve beside the config file. A custom state path also determines the default socket when `paths.socket` and `--socket` are absent. Use distinct files or overrides when hosting a worker and coordinator on the same machine.
 
-Retention uses duration strings such as `24h`, `30m`, or `1h30m`, with the units `h`, `m`, `s`, `ms`, `us`, and `ns`; there is no day unit. Periods must be nonnegative; interval must be positive. Named project jobs support `command`, `cwd`, `env`, `exclude`, `requires`, `workers`, `labels`, `platform`, and `unavailable`. `cwd` must stay inside the source directory. CLI overrides replace the corresponding project settings.
+Retention uses duration strings such as `24h`, `30m`, or `1h30m`, with the units `h`, `m`, `s`, `ms`, `us`, and `ns`; there is no day unit. Periods must be nonnegative; interval must be positive. Named project jobs support `command`, `cwd`, `env`, `exclude`, `requires`, `workers`, `labels`, `platform`, `unavailable`, and `artifacts`. `cwd` must stay inside the source directory. CLI overrides replace the corresponding project settings.
 
 For a platform-specific job, the coordinator considers only workers that report the requested OS and satisfy the other job filters. Workers without platform reporting remain eligible for unrestricted jobs. If no worker on the requested platform is reachable, `--unavailable local` can run the job only when the coordinator uses that platform. The CLI, coordinator, and eligible workers must support platform selection to use it. Agent-mode worker listings include `health.platform` when the worker reports it.
 
@@ -249,7 +304,7 @@ For a platform-specific job, the coordinator considers only workers that report 
 
 Run `relay-jobs job list` to list all coordinator receipts, newest submission first (ties sort by ID). Listing reads durable state without contacting workers. An empty list prints `No jobs.` in human mode or `[]` in agent mode. Receipt read errors fail the command.
 
-Keep the printed job ID. Query `relay-jobs job status <id>`, replay `relay-jobs job logs <id>`, or reconnect with `relay-jobs job logs <id> --follow`. Cancel with `relay-jobs job cancel <id>`. SIGINT/SIGTERM/SIGHUP while following requests cancellation. An unreachable worker leaves cancellation pending until recovery; do not submit another copy merely because a reply was lost.
+Keep the printed job ID. Query `relay-jobs job result <id>` for the receipt and artifact list, query `relay-jobs job status <id>` for the receipt, replay `relay-jobs job logs <id>`, or reconnect with `relay-jobs job logs <id> --follow`. Cancel with `relay-jobs job cancel <id>`. SIGINT/SIGTERM/SIGHUP while following requests cancellation. An unreachable worker leaves cancellation pending until recovery; do not submit another copy merely because a reply was lost.
 
 Receipts include ID, state, worker, duration, exit code, optional error, and log-expiry status. Duration includes queueing, synchronization, and execution from submission until the terminal receipt update, or until the query for active jobs. It is a duration string rounded to milliseconds, such as `1.25s`. Human output uses labeled fields; agent output uses a JSON object for one receipt or an array for `job list`.
 

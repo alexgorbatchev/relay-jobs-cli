@@ -13,27 +13,62 @@ use std::{
 
 /// Replaces a file only after its complete contents and mode are on disk.
 pub fn write_file(path: &Path, data: &[u8], mode: u32) -> Result<()> {
+    write_with(path, mode, |file| {
+        file.write_all(data)
+            .map_err(|error| Error::path("write", path, &error))
+    })
+}
+
+/// Streams a replacement without making incomplete bytes visible.
+pub fn write_with<T>(
+    path: &Path,
+    mode: u32,
+    write: impl FnOnce(&mut File) -> Result<T>,
+) -> Result<T> {
+    publish(path, mode, write, true)
+}
+
+/// Publishes a verified file only if no destination already exists.
+pub fn create_with<T>(
+    path: &Path,
+    mode: u32,
+    write: impl FnOnce(&mut File) -> Result<T>,
+) -> Result<T> {
+    publish(path, mode, write, false)
+}
+
+fn publish<T>(
+    path: &Path,
+    mode: u32,
+    write: impl FnOnce(&mut File) -> Result<T>,
+    replace: bool,
+) -> Result<T> {
     let directory = parent(path);
     ensure_directory(directory)?;
     let (mut file, temporary) = create_temporary(directory)?;
     let name = &temporary.0;
     let failed =
         |operation: &'static str| move |error: io::Error| Error::path(operation, name, &error);
-    file.write_all(data).map_err(failed("write"))?;
+    let value = write(&mut file)?;
     file.set_permissions(Permissions::from_mode(mode))
         .map_err(failed("chmod"))?;
     file.sync_all().map_err(failed("sync"))?;
     drop(file);
-    fs::rename(name, path).map_err(|error| Error::link("rename", name, path, &error))?;
-    sync_directory(directory)
+    if replace {
+        fs::rename(name, path).map_err(|error| Error::link("rename", name, path, &error))?;
+    } else {
+        fs::hard_link(name, path).map_err(|error| Error::link("link", name, path, &error))?;
+    }
+    drop(temporary);
+    sync_directory(directory)?;
+    Ok(value)
 }
 
-/// A file that disappears unless it was renamed away.
+/// Removes the temporary name on every exit path.
 struct Temporary(PathBuf);
 
 impl Drop for Temporary {
     fn drop(&mut self) {
-        // It is gone already once the replacement succeeded.
         let _ = fs::remove_file(&self.0);
     }
 }
@@ -122,7 +157,7 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn sync_directory(path: &Path) -> Result<()> {
+pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     let directory = File::open(path).map_err(|error| Error::path("open", path, &error))?;
     directory
         .sync_all()

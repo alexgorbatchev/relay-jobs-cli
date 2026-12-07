@@ -1,7 +1,7 @@
 //! The supervisor that runs one prepared command exactly once.
 
 use super::{
-    backend,
+    artifacts, backend,
     model::{
         CANCELED, CANCELED_EXIT, CANCELING, FAILED, INFRASTRUCTURE_EXIT, RUNNING, Record, STARTING,
         SUCCEEDED, valid_id,
@@ -37,11 +37,17 @@ pub fn execute(context: &Context, store: &Store, id: &str) -> Result<()> {
     store.put(&record)?;
     drop(lock);
     let (code, failure) = backend::run_command(context, store, &record);
+    let outputs = if failure.is_none() && context.error().is_none() {
+        artifacts::capture(context, store, &record)
+    } else {
+        Vec::new()
+    };
     let _lock = store.record_lock(id)?;
     let mut current = store.get(id)?;
     if current.state == CANCELING || context.error().is_some() {
         current.finish(CANCELED, CANCELED_EXIT);
     } else {
+        current.artifacts = outputs;
         current.finish(if code == 0 { SUCCEEDED } else { FAILED }, code);
     }
     if let Some(failure) = failure {

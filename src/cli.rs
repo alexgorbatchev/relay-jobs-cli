@@ -4,6 +4,7 @@ mod args;
 mod definition;
 mod jobs;
 mod output;
+mod result;
 mod service;
 mod settings;
 mod table;
@@ -200,6 +201,7 @@ fn dispatch(session: &mut Session, parsed: &Parsed, names: &[&str]) -> Result<()
         ["job", "run"] => jobs::submit(session, parsed, true),
         ["job", "list"] => jobs::list(session, parsed),
         ["job", "status"] => jobs::status(session, parsed),
+        ["job", "result"] => result::show(session, parsed),
         ["job", "logs"] => jobs::logs(session, parsed),
         ["job", "cancel"] => jobs::cancel(session, parsed),
         ["worker", "list"] => jobs::workers(session, parsed),
@@ -239,7 +241,7 @@ fn check_operands(command: &Command, parsed: &Parsed) -> Result<()> {
             }
             return Ok(());
         }
-        ["job", "status" | "logs" | "cancel"] => 1,
+        ["job", "status" | "result" | "logs" | "cancel"] => 1,
         _ => 0,
     };
     if minimum == 1 {
