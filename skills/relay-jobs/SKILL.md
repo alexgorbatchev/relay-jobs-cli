@@ -1,10 +1,10 @@
 ---
 name: relay-jobs
-description: Use when submitting remote commands, configuring workers, retrieving job results and build artifacts, recovering interrupted output, or installing relay-jobs user services.
+description: Use when submitting remote commands, configuring workers, retrieving job results and build artifacts, or installing, upgrading, and restarting relay-jobs user services.
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-22 22:15
-  last_modified: 2026-12-07 14:06
+  last_modified: 2026-12-07 15:50
   status: current
 ---
 
@@ -42,6 +42,18 @@ Environment variables. Empty XDG values count as unset. Job commands never forwa
 ## `relay-jobs coordinator`
 
 Manage the primary machine's coordinator.
+
+## `relay-jobs coordinator pause`
+
+Persist a pause in the coordinator's state directory and stop dispatching queued jobs. New submissions still receive durable job IDs. Existing dispatches finish their worker probes, source syncs, and starts. Running commands keep executing, and their logs and results remain collectible. Use `--wait` (bool, default `false`) to wait for restart readiness. Interrupting the wait leaves dispatch paused.
+
+## `relay-jobs coordinator status`
+
+Check dispatch, the number of in-flight dispatches, and restart readiness. Agent mode returns `paused` and `ready` booleans and an `in_flight` count. Restart services only after `ready: true`, preserve their state directories, then verify worker health and protocol with `worker list`. Reconnect interrupted followers by job ID.
+
+## `relay-jobs coordinator resume`
+
+Persist open dispatch and let queued jobs start under their existing IDs. Run after verifying the restarted services. Pause and resume are idempotent. Both return the same fields as `coordinator status`.
 
 ## `relay-jobs coordinator serve`
 

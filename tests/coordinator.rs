@@ -9,7 +9,7 @@ use relay_jobs::{
     error::Kind,
     job::{
         config::{Config, Retention},
-        coordinator::{self, Seen, eligible},
+        coordinator::{self, DispatchStatus, Seen, eligible},
         logs::MAX_LOG_BATCH,
         model::{Health, PROTOCOL, Record, Request, Spec, WorkerReceipt, new_id, workspace_key},
         server::{self, Handler, Response},
@@ -22,7 +22,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -210,6 +210,119 @@ fn a_lost_start_reply_is_never_replayed() {
             .is(Kind::NotFound)
     );
     assert!(!source.path().join("count").exists());
+}
+
+#[test]
+fn dispatch_pause_waits_for_sync_and_start_and_survives_restart() {
+    if !native_manager() {
+        return;
+    }
+    let worker = test_worker(2);
+    let starter = worker::handler(&worker);
+    let start = Arc::new(AtomicBool::new(false));
+    let worker_api = Endpoint::new(Arc::new({
+        let start = start.clone();
+        let renewals = AtomicUsize::new(0);
+        let sync = worker.dir.path().join("sync");
+        move |request| {
+            if request.path == "/jobs" && renewals.fetch_add(1, Ordering::Relaxed) == 1 {
+                wait_for("release source sync", || sync.exists());
+            }
+            if request.path.ends_with("/start") {
+                wait_for("release start", || start.load(Ordering::Acquire));
+            }
+            starter(request)
+        }
+    }));
+    let dir = scratch();
+    let state = dir.path().join("state");
+    let config = || vec![worker_config("worker", &worker_api.socket_text(), &[])];
+    let client = Cli::new();
+    let serve = |first: &TestCoordinator| {
+        let owner = first.coordinator.clone();
+        Endpoint::serving(move |context, socket| coordinator::serve(context, socket, &owner))
+    };
+    let first = coordinator(&state, config());
+    let endpoint = serve(&first);
+    let source = Source::new();
+    let running = source.request(&[
+        "sh",
+        "-c",
+        "printf begun; until [ -e go ]; do sleep .05; done; printf done",
+    ]);
+    block_on(first.submit(&first.context, &running)).unwrap();
+    wait(|| first.store.get(&running.id), &["syncing"]);
+
+    let rpc = relay_jobs::job::rpc::Rpc::new(&endpoint.socket);
+    let status = || {
+        rpc.get::<DispatchStatus>(&background(), "/dispatch")
+            .unwrap()
+    };
+    let socket = endpoint.socket_text();
+    let mut pausing = client
+        .command(&["--socket", &socket, "coordinator", "pause", "--wait"])
+        .env("AGENT", "1")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for("dispatch pause", || status().paused);
+    assert!(!status().ready);
+    assert_eq!(status().in_flight, 1);
+    let queued = Source::new();
+    let queued_request = queued.request(&["printf", "after resume"]);
+    let accepted = block_on(first.submit(&first.context, &queued_request)).unwrap();
+    assert_eq!(accepted.state, "queued");
+
+    fs::write(worker.dir.path().join("sync"), "").unwrap();
+    wait(|| first.store.get(&running.id), &["starting"]);
+    assert!(pausing.try_wait().unwrap().is_none());
+    assert!(!status().ready);
+    start.store(true, Ordering::Release);
+    wait_for("pause command completed", || {
+        pausing.try_wait().unwrap().is_some()
+    });
+    let paused = pausing.wait_with_output().unwrap();
+    assert!(paused.status.success(), "{paused:?}");
+    assert_json(&paused.stdout, true, true, 0);
+    let record = wait(|| first.store.get(&running.id), &["running"]);
+    assert_eq!(first.store.get(&queued_request.id).unwrap().state, "queued");
+    endpoint.stop().unwrap();
+    drop(first);
+
+    let second = coordinator(&state, config());
+    let endpoint = serve(&second);
+    let socket = endpoint.socket_text();
+    let paused = client.agent(&["--socket", &socket, "coordinator", "status"]);
+    assert!(paused.status.success(), "{paused:?}");
+    assert_json(&paused.stdout, true, true, 0);
+    fs::write(Path::new(&record.workspace).join("go"), "").unwrap();
+    wait(|| second.store.get(&running.id), &["succeeded"]);
+    assert_eq!(
+        fs::read(second.store.path(&running.id, "stdout")).unwrap(),
+        b"begundone"
+    );
+    assert_eq!(
+        second.store.get(&queued_request.id).unwrap().state,
+        "queued"
+    );
+
+    let resumed = client.agent(&["--socket", &socket, "coordinator", "resume"]);
+    assert!(resumed.status.success(), "{resumed:?}");
+    let resumed: serde_json::Value = serde_json::from_slice(&resumed.stdout).unwrap();
+    assert_eq!(resumed["paused"], false);
+    assert_eq!(resumed["ready"], false);
+    wait(|| second.store.get(&queued_request.id), &["succeeded"]);
+    assert_eq!(
+        fs::read(second.store.path(&queued_request.id, "stdout")).unwrap(),
+        b"after resume"
+    );
+}
+
+fn assert_json(output: &[u8], paused: bool, ready: bool, in_flight: usize) {
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(output).unwrap(),
+        serde_json::json!({"paused": paused, "ready": ready, "in_flight": in_flight})
+    );
 }
 
 #[test]

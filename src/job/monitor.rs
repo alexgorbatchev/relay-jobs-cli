@@ -8,7 +8,7 @@ use super::{
     coordinator::{Coordinator, Seen},
     model::{
         CANCELED, CANCELED_EXIT, CANCELING, FAILED, INFRASTRUCTURE_EXIT, POLL_INTERVAL, PREPARED,
-        QUEUED, Record, SYNCING,
+        QUEUED, RUNNING, Record, SYNCING,
     },
 };
 use crate::{
@@ -31,7 +31,11 @@ impl Coordinator {
         }
         let mut reported = false;
         while context.error().is_none() {
-            let delay = match self.step(&context, &mut record, &mut seen).await {
+            let step = self.step(&context, &mut record, &mut seen).await;
+            if step.is_ok() && (record.state == QUEUED || record.terminal()) {
+                self.dispatch.settle(record.id());
+            }
+            let delay = match step {
                 Ok(true) => break,
                 Ok(false) => {
                     reported = false;
@@ -68,7 +72,11 @@ impl Coordinator {
         }
         match record.state.as_str() {
             QUEUED => {
-                let Err(error) = self.assign(context, record, seen).await else {
+                let assigned = async {
+                    self.dispatch.admit(context, record.id()).await?;
+                    self.assign(context, record, seen).await
+                };
+                let Err(error) = assigned.await else {
                     return Ok(false);
                 };
                 if context.error().is_some() {
@@ -128,8 +136,18 @@ impl Coordinator {
             error.context("worker status unavailable; job will not be replayed")
         })?;
         if latest.state == PREPARED {
+            if !self.dispatch.in_flight(record.id()) {
+                return Err(crate::error::Error::new(
+                    "worker returned to a reservation after start",
+                ));
+            }
             self.start_prepared(context, record).await?;
             return Ok(false);
+        }
+        if latest.state == RUNNING || latest.terminal() {
+            // Execution is independent of the daemons now. Output collection
+            // can resume from the same job after a restart.
+            self.dispatch.settle(record.id());
         }
         match self.copy_logs(context, record).await {
             Ok(()) => {}

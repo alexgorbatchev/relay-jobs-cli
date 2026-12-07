@@ -148,6 +148,22 @@ relay-jobs job result JOB_ID --wait --output ./release
 Replace `JOB_ID` with the ID printed on submission. The executable lands at
 `./release/target/release/my-cli` with its original permission bits. Results
 remain downloadable by job ID until expiry, independent of workspace reuse.
+
+## Coordinator maintenance
+
+```sh
+relay-jobs coordinator pause --wait
+# Restart services or replace their binaries using the same state directories.
+relay-jobs coordinator status
+relay-jobs worker list
+relay-jobs coordinator resume
+```
+
+`pause --wait` returns when every in-flight source sync and job start has
+settled. Running commands continue on their workers. Submissions while paused
+receive job IDs and stay queued. The pause survives a coordinator restart, so
+check that workers are reachable and run the expected protocol before resuming.
+Clients following output can reconnect by job ID after the coordinator is back.
 `relay-jobs job result JOB_ID --wait` also works for a test job, returning its
 exit code and an empty artifact list when it only writes to stdout/stderr.
 Use `relay-jobs job logs JOB_ID` to read those streams after the job finishes.
@@ -216,6 +232,12 @@ Upgrade the CLI, coordinator, and workers together for artifact support. Existin
 | `--worker-timeout <duration>` | — | `1s` | Positive availability budget per worker, including SSH setup and health response |
 
 Set `[coordinator] worker_timeout = "1s"` in user TOML to configure the availability budget for scheduling and listing. `--worker-timeout` overrides it; explicit coordinator service installation flags persist across restarts. This budget covers waiting for a connection, SSH setup and the health response, rather than command execution. `worker list` probes concurrently, preserves configuration order and shows worker Status in human mode (`ready`, `working`, `unreachable`, `incompatible`, or `unavailable`) and probe failures in each entry's `error` field in agent mode. Human Slots show occupied/total (`1/2`); failed probes show `—` for unknown values and include their diagnostic in Status. Warm shows `—` because listing has no source workspace to assess. An offline worker does not fail the listing; coordinator/API failures still exit nonzero. The CLI allows two additional seconds for the coordinator response. A listing override applies to that request; scheduling uses the running coordinator's settings.
+
+`relay-jobs coordinator pause`:
+
+| Flag | Short | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--wait` | — | `false` | Wait for in-flight dispatches to settle before returning |
 
 `relay-jobs job exec -- <command...>` and `relay-jobs job run <name>`:
 

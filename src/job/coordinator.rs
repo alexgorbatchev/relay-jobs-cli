@@ -5,6 +5,7 @@
 
 use super::{
     config::{Config, Retention, WorkerConfig},
+    dispatch::Dispatch,
     model::{
         CANCEL_TIMEOUT, CANCELED, CANCELED_EXIT, CANCELING, CONNECT_TIMEOUT, Health, PREPARED,
         Paths, QUEUED, Record, Request, STARTING, SYNCING, Spec, WorkerReceipt, valid_id,
@@ -34,11 +35,14 @@ use std::{
 use tokio::sync::{Mutex as TaskMutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
+pub use super::dispatch::DispatchStatus;
+
 pub struct Coordinator {
     pub store: Store,
     pub workers: Vec<Transport>,
     pub local: Arc<Worker>,
     pub retention: Retention,
+    pub(super) dispatch: Dispatch,
     state: Mutex<State>,
     idle: Condvar,
 }
@@ -145,6 +149,7 @@ impl Coordinator {
                 .collect(),
             local: Arc::new(local),
             retention,
+            dispatch: Dispatch::default(),
             state: Mutex::default(),
             idle: Condvar::new(),
         }
@@ -158,8 +163,12 @@ impl Coordinator {
 
     /// Resumes every unfinished job under its existing ID.
     pub fn start(self: &Arc<Self>, context: &Context) -> Result<()> {
+        self.dispatch.restore(&self.store.dir)?;
         for record in self.store.list()? {
             if !record.terminal() {
+                if matches!(record.state.as_str(), SYNCING | STARTING | PREPARED) {
+                    self.dispatch.recover(record.id());
+                }
                 self.launch(context, record);
             }
         }
@@ -496,7 +505,10 @@ impl Coordinator {
         }
         let (store, read) = (self.store.clone(), id.to_owned());
         let mut record = match blocking(move || store.get(&read)).await {
-            Ok(record) if record.terminal() => return Ok(record),
+            Ok(record) if record.terminal() => {
+                self.dispatch.settle(id);
+                return Ok(record);
+            }
             Ok(record) => record,
             Err(error) => {
                 if let Some(task) = running {
@@ -525,6 +537,7 @@ impl Coordinator {
             self.launch_canceling(canceling);
             return Err(error);
         }
+        self.dispatch.settle(id);
         Ok(record)
     }
 
@@ -658,6 +671,15 @@ async fn route(
     let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
     let post = request.method == Method::POST;
     match segments[..] {
+        ["dispatch"] if request.is_read() => Response::json(&coordinator.dispatch.status()),
+        ["dispatch", action @ ("pause" | "resume")] if post => {
+            let paused = action == "pause";
+            Response::result(
+                blocking(move || coordinator.dispatch.set(&coordinator.store.dir, paused)).await,
+            )
+        }
+        ["dispatch"] => Response::method_not_allowed("GET, HEAD"),
+        ["dispatch", "pause" | "resume"] => Response::method_not_allowed("POST"),
         ["jobs"] if request.is_read() => {
             Response::result(blocking(move || coordinator.list()).await)
         }

@@ -301,13 +301,21 @@ pub fn command() -> Command {
         .subcommand(job_commands())
         .subcommand(worker_commands())
         .subcommand(
-            group("coordinator", "Manage the local coordinator").subcommand(
+            group("coordinator", "Manage the local coordinator").subcommands([
                 listed("serve")
                     .about("Run the coordinator")
                     .args(daemon_paths(Role::Coordinator))
                     .args(retention())
                     .arg(worker_timeout()),
-            ),
+                listed("pause")
+                    .about("Pause job dispatch across coordinator restarts")
+                    .arg(flag(
+                        "wait",
+                        "Wait for source syncs and job starts to settle",
+                    )),
+                listed("status").about("Show dispatch and restart readiness"),
+                listed("resume").about("Allow the coordinator to dispatch queued jobs"),
+            ]),
         )
         .subcommands(internal_commands())
         .subcommand(service_commands())

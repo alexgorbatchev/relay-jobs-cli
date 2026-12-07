@@ -3,6 +3,8 @@
 # User configuration: ~/.config/relay-jobs/relay-jobs.toml
 # Paths are optional; relative values resolve from this file's directory.
 # Workers default to separate relay-jobs-worker state/cache directories.
+# Before restarting services, run relay-jobs coordinator pause --wait.
+# Check worker health after restart, then run relay-jobs coordinator resume.
 
 [coordinator]
 worker_timeout = "1s"

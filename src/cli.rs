@@ -207,6 +207,9 @@ fn dispatch(session: &mut Session, parsed: &Parsed, names: &[&str]) -> Result<()
         ["worker", "list"] => jobs::workers(session, parsed),
         ["worker", "serve"] => serve_worker(session, parsed),
         ["coordinator", "serve"] => serve_coordinator(session, parsed),
+        ["coordinator", action @ ("pause" | "status" | "resume")] => {
+            dispatch_control(session, parsed, action)
+        }
         ["service", "install"] => service::install(session, parsed),
         ["execution", "run"] => {
             let store = Store::new(&session.settings(parsed)?.paths.state);
@@ -363,6 +366,45 @@ fn serve_coordinator(session: &mut Session, parsed: &Parsed) -> Result<()> {
     let result = coordinator::serve(&session.context, &settings.paths.socket, &coordinator);
     coordinator.close();
     result
+}
+
+fn dispatch_control(session: &mut Session, parsed: &Parsed, action: &str) -> Result<()> {
+    use crate::job::{coordinator::DispatchStatus, model::POLL_INTERVAL};
+    use hyper::Method;
+
+    let rpc = session.rpc(parsed)?;
+    let mut status: DispatchStatus = if action == "status" {
+        rpc.get(&session.context, "/dispatch")?
+    } else {
+        rpc.call(
+            &session.context,
+            Method::POST,
+            &format!("/dispatch/{action}"),
+            None::<&()>,
+        )?
+    };
+    if parsed.is_set("wait") {
+        while !status.ready {
+            if !status.paused {
+                return Err(Error::new(
+                    "dispatch resumed while waiting for restart readiness",
+                ));
+            }
+            context::block_on(async {
+                session.context.run(tokio::time::sleep(POLL_INTERVAL)).await
+            })?;
+            status = rpc.get(&session.context, "/dispatch")?;
+        }
+    }
+    if cli_deps::is_agent_mode() {
+        return output::print_json(&mut session.out, &status);
+    }
+    let dispatch = if status.paused { "paused" } else { "open" };
+    let ready = if status.ready { "yes" } else { "no" };
+    session.out.print(&format!(
+        "Dispatch: {dispatch}\nIn-flight dispatches: {}\nReady to restart: {ready}\n",
+        status.in_flight
+    ))
 }
 
 #[cfg(test)]
