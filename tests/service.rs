@@ -205,3 +205,204 @@ fn failed_installations_are_reported() {
         }
     }
 }
+
+#[test]
+fn upgrade_without_managed_services_is_a_noop() {
+    let cli = Cli::new();
+    let output = cli.run(&["service", "upgrade", "--detach"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        text(&output.stdout),
+        "No managed Relay Jobs services on this host\n"
+    );
+    assert!(!cli.path(".local/share/relay-jobs").exists());
+}
+
+#[test]
+fn detached_upgrade_restores_open_dispatch() {
+    detached_upgrade(false);
+}
+
+#[test]
+fn detached_upgrade_preserves_operator_pause() {
+    detached_upgrade(true);
+}
+
+fn detached_upgrade(paused: bool) {
+    use relay_jobs::job::{
+        model::{Health, PROTOCOL},
+        server::Response,
+    };
+    use std::{
+        io::Write,
+        path::{Path, PathBuf},
+        process::{Child, Command, Stdio},
+        sync::{
+            Arc,
+            atomic::{AtomicI64, Ordering},
+        },
+    };
+
+    // The manager shim controls only test-owned daemons and never calls systemd.
+    struct Running {
+        pids: Vec<PathBuf>,
+        original: Vec<Child>,
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            for file in &self.pids {
+                if let Ok(pid) = fs::read_to_string(file)
+                    && let Ok(pid) = pid.trim().parse()
+                    && let Some(pid) = rustix::process::Pid::from_raw(pid)
+                {
+                    let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+                }
+            }
+            for child in &mut self.original {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn pid_file(home: &Path, role: &str) -> PathBuf {
+        home.join(format!("relay-jobs-{role}.service.pid"))
+    }
+
+    let mut cli = Cli::new();
+    let tools = cli.path("manager");
+    fs::create_dir(&tools).unwrap();
+    let mut search = vec![tools.clone()];
+    search.extend(std::env::split_paths(&cli.search));
+    cli.search = std::env::join_paths(search).unwrap();
+    write_tool(
+        &tools.join("systemctl"),
+        r#"#!/bin/sh
+set -eu
+case "$2" in
+  show)
+    cat "$HOME/$5.pid"
+    ;;
+  restart)
+    role=${3#relay-jobs-}
+    role=${role%.service}
+    sync_file="$HOME/$3.pid"
+    kill -TERM "$(cat "$sync_file")"
+    while [ -S "$HOME/$role.sock" ]; do sleep 0.01; done
+    "$HOME/.local/share/relay-jobs/bin/relay-jobs" "$role" serve --socket "$HOME/$role.sock" </dev/null >"$HOME/$role.log" 2>&1 &
+    echo "$!" >"$sync_file"
+    ;;
+esac
+"#,
+    );
+
+    let target = cli.path(".local/share/relay-jobs/bin/relay-jobs");
+    let profile = cli.path(".config/relay-jobs/relay-jobs.toml");
+    let protocol = Arc::new(AtomicI64::new(PROTOCOL + 1));
+    let peer = Endpoint::new({
+        let protocol = protocol.clone();
+        Arc::new(move |_| {
+            Response::json(&Health {
+                protocol: protocol.load(Ordering::Relaxed),
+                ..Health::default()
+            })
+        })
+    });
+    fs::create_dir_all(profile.parent().unwrap()).unwrap();
+    fs::write(
+        &profile,
+        format!(
+            "[[workers]]\nname = \"test-worker\"\nsocket = \"{}\"\n\
+             [[workers]]\nname = \"peer\"\nsocket = \"{}\"\n",
+            cli.path("worker.sock").display(),
+            peer.socket_text()
+        ),
+    )
+    .unwrap();
+    let mut running = Running {
+        pids: Vec::new(),
+        original: Vec::new(),
+    };
+    for role in ["coordinator", "worker"] {
+        let socket = cli.path(&format!("{role}.sock"));
+        let output = cli.run(&[
+            "service",
+            "install",
+            "--role",
+            role,
+            "--socket",
+            socket.to_str().unwrap(),
+        ]);
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    // An ELF with trailing data still executes. Make the existing build differ
+    // so this exercises the replacement path without depending on a download.
+    let mut previous = fs::OpenOptions::new().append(true).open(&target).unwrap();
+    previous.write_all(b"previous build").unwrap();
+    drop(previous);
+    for role in ["coordinator", "worker"] {
+        let socket = cli.path(&format!("{role}.sock"));
+        let log = cli.path(&format!("{role}.log"));
+        let mut child = Command::new(&target)
+            .args([role, "serve", "--socket", socket.to_str().unwrap()])
+            .env_clear()
+            .env("HOME", cli.home.path())
+            .env("PATH", &cli.search)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        let file = pid_file(cli.home.path(), role);
+        fs::write(&file, child.id().to_string()).unwrap();
+        wait_for("service socket", || {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "{role} exited: {}",
+                fs::read_to_string(&log).unwrap()
+            );
+            socket.exists()
+        });
+        running.pids.push(file);
+        running.original.push(child);
+    }
+
+    let socket = cli.path("coordinator.sock");
+    let socket = socket.to_str().unwrap();
+    let rejected = cli.run(&["service", "upgrade"]);
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(text(&rejected.stderr).contains("peer uses protocol"));
+    let status = cli.agent(&["coordinator", "status", "--socket", socket]);
+    assert!(text(&status.stdout).contains("\"paused\":false"));
+    assert!(fs::read(&target).unwrap().ends_with(b"previous build"));
+    protocol.store(PROTOCOL, Ordering::Relaxed);
+    if paused {
+        let pause = cli.agent(&["coordinator", "pause", "--wait", "--socket", socket]);
+        assert!(pause.status.success(), "{pause:?}");
+    }
+    let output = cli.run(&["service", "upgrade", "--detach"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(text(&output.stdout).contains("Service upgrade started"));
+    let log = target.with_file_name("upgrade.log");
+    wait_for("upgrade finished", || {
+        let status = fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            !status.contains("[ERROR]") && !status.contains("panicked"),
+            "{status}"
+        );
+        status.contains("Service upgrade complete")
+    });
+    assert!(fs::read(&target).unwrap() == fs::read(BINARY).unwrap());
+    for (file, child) in running.pids.iter().zip(&running.original) {
+        assert_ne!(
+            fs::read_to_string(file).unwrap().trim(),
+            child.id().to_string()
+        );
+    }
+    let status = cli.agent(&["coordinator", "status", "--socket", socket]);
+    assert!(status.status.success(), "{status:?}");
+    assert!(text(&status.stdout).contains(&format!("\"paused\":{paused}")));
+    assert!(!target.with_file_name("upgrade-candidate").exists());
+}

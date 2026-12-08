@@ -300,7 +300,15 @@ pub fn output<S: AsRef<OsStr>>(
     captured(context, command, program, capture)
 }
 
-fn captured(context: &Context, mut command: Command, program: &OsStr, capture: Capture) -> Output {
+pub(crate) fn captured(
+    context: &Context,
+    mut command: Command,
+    program: &OsStr,
+    capture: Capture,
+) -> Output {
+    if let Err(error) = context.check() {
+        return Output::failed(error);
+    }
     let mut start = || -> Result<_> {
         let system = |error: io::Error| Error::system(&error);
         let (reader, writer) = creating(io::pipe).map_err(system)?;

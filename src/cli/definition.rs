@@ -236,7 +236,7 @@ fn worker_commands() -> Command {
 }
 
 fn service_commands() -> Command {
-    group("service", "Install Linux background services").subcommand(
+    group("service", "Manage local background services").subcommands([
         listed("install")
             .about("Install and start a user service")
             .args(install_paths())
@@ -251,7 +251,14 @@ fn service_commands() -> Command {
                 "binary",
                 "Binary to install, default current executable",
             )),
-    )
+        listed("upgrade")
+            .about("Upgrade installed local services using this executable")
+            .arg(flag(
+                "detach",
+                "Stage the update and run the cutover in the background",
+            ))
+            .arg(flag("apply", "").hide(true)),
+    ])
 }
 
 /// Commands that execution units and SSH invoke. Units started by any version
@@ -402,6 +409,25 @@ fn catalog() -> TechCatalog {
                 (
                     "PATH",
                     "Finds rsync, native and required tools; jobs get it",
+                ),
+            ]),
+        ),
+        (
+            format!("{NAME} service upgrade"),
+            variables(&[
+                STATE,
+                (
+                    "XDG_DATA_HOME",
+                    "Managed Linux service binary base; default ~/.local/share",
+                ),
+                (
+                    "XDG_CONFIG_HOME",
+                    "User configuration and Linux unit directory base",
+                ),
+                ("PATH", "Finds the native service manager"),
+                (
+                    "XDG_RUNTIME_DIR",
+                    "Linux user runtime directory; default /run/user/<uid>",
                 ),
             ]),
         ),

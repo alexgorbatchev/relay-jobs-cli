@@ -5,7 +5,9 @@
   <key>Label</key><string>com.relay-jobs.worker</string>
   <key>ProgramArguments</key>
   <array>
-    <!-- Set this to the absolute installed executable path. -->
+    <!-- Set this to the absolute installed executable path. For service upgrade,
+         use $HOME/.local/share/relay-jobs/bin/relay-jobs with $HOME expanded and
+         run the first upgrade before bootstrapping this LaunchAgent. -->
     <string>/usr/local/bin/relay-jobs</string>
     <string>worker</string><string>serve</string>
   </array>

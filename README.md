@@ -149,21 +149,6 @@ Replace `JOB_ID` with the ID printed on submission. The executable lands at
 `./release/target/release/my-cli` with its original permission bits. Results
 remain downloadable by job ID until expiry, independent of workspace reuse.
 
-## Coordinator maintenance
-
-```sh
-relay-jobs coordinator pause --wait
-# Restart services or replace their binaries using the same state directories.
-relay-jobs coordinator status
-relay-jobs worker list
-relay-jobs coordinator resume
-```
-
-`pause --wait` returns when every in-flight source sync and job start has
-settled. Running commands continue on their workers. Submissions while paused
-receive job IDs and stay queued. The pause survives a coordinator restart, so
-check that workers are reachable and run the expected protocol before resuming.
-Clients following output can reconnect by job ID after the coordinator is back.
 `relay-jobs job result JOB_ID --wait` also works for a test job, returning its
 exit code and an empty artifact list when it only writes to stdout/stderr.
 Use `relay-jobs job logs JOB_ID` to read those streams after the job finishes.
@@ -183,6 +168,41 @@ artifacts = ["target/aarch64-apple-darwin/release/my-cli"]
 Run `relay-jobs job run macos-release --detach` and use the same result command
 to download the binary. A release job can instead declare the signed package
 its release script produces.
+
+## Coordinator maintenance
+
+```sh
+relay-jobs coordinator pause --wait
+# Restart services or replace their binaries using the same state directories.
+relay-jobs coordinator status
+relay-jobs worker list
+relay-jobs coordinator resume
+```
+
+`pause --wait` returns when every in-flight source sync and job start has
+settled. Running commands continue on their workers. Submissions while paused
+receive job IDs and stay queued. The pause survives a coordinator restart, so
+check that workers are reachable and run the expected protocol before resuming.
+Clients following output can reconnect by job ID after the coordinator is back.
+
+Run `relay-jobs service upgrade` from the newly installed executable to update
+standard Relay Jobs services on this host. Add `--detach` in package install
+hooks. The command stages the executable before returning and writes completion
+or failure to `upgrade.log` beside the managed service binary.
+
+On Linux, the updater handles the default user units created by `service install`.
+On macOS, it handles the standard LaunchAgent labels and the managed executable
+under `~/.local/share/relay-jobs/bin/`. An existing package-managed LaunchAgent
+running from `relay-jobs/current/relay-jobs` can migrate to that managed path.
+
+Hosts can update independently while the worker protocol stays the same. The
+upgrader checks live local workers and workers reachable from the local coordinator.
+It preserves an existing operator pause and only resumes a pause it initiated
+after verifying the restarted services. The dispatch wait is capped at 60 seconds.
+If it expires, the existing executable stays in place and the updater reopens
+dispatch if it paused dispatch itself.
+Coordinators without dispatch pause need a one-time maintenance cutover before
+using the automatic updater.
 
 # Options & Flags
 

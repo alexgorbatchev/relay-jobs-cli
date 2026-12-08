@@ -90,6 +90,7 @@ mod native {
             ));
         }
         let contents = fs::read(&binary).map_err(|error| Error::path("open", &binary, &error))?;
+        let _lock = super::super::upgrade::acquire(&target.with_file_name("upgrade.lock"))?;
         durable::write_file(&target, &contents, 0o755)?;
         let search = paths::search_path();
         let command: Vec<String> = command(settings, parsed, &target, role)

@@ -4,7 +4,7 @@ description: Use when submitting remote commands, configuring workers, retrievin
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-22 22:15
-  last_modified: 2026-12-07 15:50
+  last_modified: 2026-12-07 16:31
   status: current
 ---
 
@@ -204,6 +204,25 @@ Cancel queued work or stop the worker's native execution jobs and their descenda
 ## `relay-jobs service`
 
 Manage reproducible user-service installation.
+
+## `relay-jobs service upgrade`
+
+Run the new executable with `service upgrade` to replace the managed binary and
+restart the standard local services. `--detach` (bool, default `false`) stages the
+binary and returns after starting the updater. Read `upgrade.log` beside the
+managed binary to verify its final result. Linux uses the same XDG paths as
+`service install` and macOS uses the standard Relay Jobs LaunchAgent labels and
+`~/.local/share/relay-jobs/bin/relay-jobs`.
+The Linux user manager uses `XDG_RUNTIME_DIR` or `/run/user/<uid>`.
+
+Roll out compatible releases independently on each host. A reported protocol
+mismatch or a coordinator without dispatch pause blocks automatic cutover.
+Dispatch retains an existing pause. When the updater pauses dispatch, it waits
+up to 60 seconds for syncs and starts, then checks restarted services before
+resuming. A drain timeout leaves the old binary in place and restores the
+previous dispatch policy.
+After a cutover failure, inspect the update log and coordinator status before
+resuming. The global `--socket` override applies to the coordinator.
 
 ## `relay-jobs service install`
 

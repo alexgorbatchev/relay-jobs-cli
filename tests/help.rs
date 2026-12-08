@@ -46,7 +46,7 @@ fn command_paths() -> Vec<Vec<String>> {
 fn every_agent_screen_opens_with_the_skill_alert() {
     let cli = Cli::new();
     let paths = command_paths();
-    assert_eq!(paths.len(), 20);
+    assert_eq!(paths.len(), 21);
     let mut screens = Vec::new();
     for path in &paths {
         let mut flag = path.clone();

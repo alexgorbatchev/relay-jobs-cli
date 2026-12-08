@@ -8,6 +8,7 @@ mod result;
 mod service;
 mod settings;
 mod table;
+mod upgrade;
 
 use crate::{
     context::{self, Context},
@@ -158,9 +159,13 @@ impl Session {
     }
 }
 
+fn configured_command() -> Result<Command> {
+    cli_command_kit::setup(command(), Mode::from_env(), &help_options())
+        .map_err(|error| Error::new(format!("configuring help: {error}")))
+}
+
 fn run(session: &mut Session, args: &[OsString]) -> Result<()> {
-    let root = cli_command_kit::setup(command(), Mode::from_env(), &help_options())
-        .map_err(|error| Error::new(format!("configuring help: {error}")))?;
+    let root = configured_command()?;
     let (path, rest) = args::find(&root, args);
     let parsed = args::parse(&path, rest)?;
     if parsed.is_set(args::HELP) {
@@ -211,6 +216,7 @@ fn dispatch(session: &mut Session, parsed: &Parsed, names: &[&str]) -> Result<()
             dispatch_control(session, parsed, action)
         }
         ["service", "install"] => service::install(session, parsed),
+        ["service", "upgrade"] => upgrade::run(session, parsed),
         ["execution", "run"] => {
             let store = Store::new(&session.settings(parsed)?.paths.state);
             let id = parsed.string("id").unwrap_or_default();
