@@ -20,6 +20,7 @@ interval = "1h"
 # Replace the SSH alias and socket with the worker account's settings.
 # Omit host for a local Unix socket.
 # Workers with free slots are ranked by 15-second average CPU use, then workspace warmth and occupancy.
+# When a full worker frees a slot, it gives the first waiting job a chance to reserve it.
 [[workers]]
 name = "linux"
 host = "build-worker"

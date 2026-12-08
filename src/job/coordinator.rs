@@ -47,8 +47,7 @@ pub struct Coordinator {
     idle: Condvar,
 }
 
-/// Workers that match a waiting job's platform and required tools. Only their
-/// occupancy keeps it waiting.
+/// Workers proven to match a job's platform and required tools.
 #[derive(Default)]
 pub struct Seen(HashSet<String>);
 
@@ -85,6 +84,7 @@ impl Drop for Monitor {
                 &[("id", &self.id), ("error", "unexpected failure")],
             );
         }
+        self.coordinator.leave_worker_queues(&self.id);
         let mut state = self.coordinator.state();
         state.jobs.remove(&self.id);
         state.running -= 1;
@@ -276,15 +276,10 @@ impl Coordinator {
         }
         let known: &Seen = seen;
         let probes: Vec<Result<Option<Health>>> = join_all(eligible.iter().map(async |worker| {
-            if known.0.contains(&worker.config.name) && !worker.may_ask() {
+            if known.0.contains(&worker.config.name) && !worker.may_probe(record.id()) {
                 return Ok(None);
             }
-            let health = worker.health(context, &record.request).await;
-            let full = health
-                .as_ref()
-                .is_ok_and(|health| health.busy >= health.slots);
-            worker.note_occupancy(full);
-            health.map(Some)
+            worker.health(context, &record.request).await.map(Some)
         }))
         .await;
         let mut available = Vec::new();
@@ -296,21 +291,32 @@ impl Coordinator {
             match probe {
                 // It was full a moment ago, or nothing could be asked.
                 Ok(None) => busy = true,
-                Err(error) if error.is(Kind::Exhausted) => busy = true,
-                Err(error) if error.api_status().is_some() => {
-                    misconfigured.push(error.message().to_owned());
+                Err(_) if context.error().is_some() => transport.leave_queue(record.id()),
+                Err(error) => {
+                    if error.api_status().is_some() {
+                        transport.leave_queue(record.id());
+                        misconfigured.push(error.message().to_owned());
+                    } else {
+                        transport.forget_occupancy();
+                        busy |= error.is(Kind::Exhausted);
+                    }
                 }
-                Err(_) => {}
-                Ok(Some(health)) if !spec.matches_platform(&health.platform) => {}
-                Ok(Some(health)) if !health.missing.is_empty() => {
-                    misconfigured.push(format!(
-                        "{name} missing tools: {}",
-                        health.missing.join(",")
-                    ));
+                Ok(Some(health)) if !spec.matches_platform(&health.platform) => {
+                    transport.leave_queue(record.id());
                 }
                 Ok(Some(health)) => {
+                    if !health.missing.is_empty() {
+                        transport.leave_queue(record.id());
+                        misconfigured.push(format!(
+                            "{name} missing tools: {}",
+                            health.missing.join(",")
+                        ));
+                        continue;
+                    }
                     seen.0.insert(name.clone());
-                    if health.busy >= health.slots {
+                    let full = health.busy >= health.slots;
+                    transport.note_occupancy(record.id(), full);
+                    if full || !transport.has_turn(record.id()) {
                         busy = true;
                     } else {
                         available.push(Candidate { transport, health });
@@ -355,9 +361,14 @@ impl Coordinator {
         let (options, mut busy) = self.candidates(context, record, seen).await?;
         for option in options {
             let transport = option.transport;
+            if !transport.has_turn(record.id()) {
+                busy = true;
+                continue;
+            }
             let reserved = transport
                 .fetch::<_, Record>(context, Method::POST, "/jobs", Some(&record.request))
                 .await;
+            transport.leave_queue(record.id());
             let prepared = match reserved {
                 Ok(prepared) => prepared,
                 Err(error) => match error.api_status() {
@@ -380,6 +391,7 @@ impl Coordinator {
                     prepared.state
                 )));
             }
+            self.leave_worker_queues(record.id());
             record.worker.clone_from(&transport.config.name);
             record.state = SYNCING.into();
             record.workspace.clone_from(&prepared.workspace);
@@ -425,6 +437,12 @@ impl Coordinator {
         Err(Error::new(
             "no reachable worker; local fallback is disabled",
         ))
+    }
+
+    fn leave_worker_queues(&self, id: &str) {
+        for worker in &self.workers {
+            worker.leave_queue(id);
+        }
     }
 
     async fn assign_local(self: &Arc<Self>, context: &Context, record: &mut Record) -> Result<()> {

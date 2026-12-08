@@ -19,6 +19,7 @@ use hyper::Method;
 use rustix::io::FdFlags;
 use serde::Serialize;
 use std::{
+    collections::VecDeque,
     ffi::{OsStr, OsString},
     fs::File,
     os::{fd::AsFd, unix::process::CommandExt},
@@ -44,10 +45,10 @@ pub struct Transport {
 /// What waiting jobs last learned about a worker's slots.
 #[derive(Default)]
 struct Occupancy {
+    /// Jobs waiting to use this worker since its slots filled.
+    waiting: VecDeque<String>,
     /// Set while the worker's latest answer was that it is full.
     full_until: Option<Instant>,
-    /// One job is asking again on behalf of the others.
-    asking: bool,
 }
 
 /// How long a stopped tunnel may take to exit and close its diagnostics. A
@@ -118,30 +119,51 @@ impl Transport {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Records a probe's outcome: whether the worker is full, or false when
-    /// that is not known.
-    pub fn note_occupancy(&self, full: bool) {
-        *self.occupancy() = Occupancy {
-            full_until: full.then(|| Instant::now() + POLL_INTERVAL),
-            asking: false,
-        };
+    /// Checks the waiting order before probing. Other workers have their own
+    /// queue and can still accept a job that waits for this one.
+    pub(super) fn may_probe(&self, id: &str) -> bool {
+        let mut occupancy = self.occupancy();
+        if occupancy.waiting.front().is_some_and(|first| first != id) {
+            if !occupancy.waiting.iter().any(|job| job == id) {
+                occupancy.waiting.push_back(id.to_owned());
+            }
+            return false;
+        }
+        !occupancy
+            .full_until
+            .is_some_and(|until| Instant::now() < until)
     }
 
-    /// Whether a waiting job may ask for a slot. A full worker is asked by one
-    /// job per polling interval, and the others wait for its answer. They ask
-    /// for themselves when it does not come within another interval.
-    pub fn may_ask(&self) -> bool {
+    /// Records usable health results, keeping the head's turn through the
+    /// reservation so a second monitor cannot take the newly available slot.
+    pub(super) fn note_occupancy(&self, id: &str, full: bool) {
         let mut occupancy = self.occupancy();
-        let now = Instant::now();
-        match occupancy.full_until {
-            Some(until) if now < until => false,
-            Some(_) if !occupancy.asking => {
-                occupancy.asking = true;
-                occupancy.full_until = Some(now + POLL_INTERVAL);
-                true
-            }
-            _ => true,
+        if (full || !occupancy.waiting.is_empty()) && !occupancy.waiting.iter().any(|job| job == id)
+        {
+            occupancy.waiting.push_back(id.to_owned());
         }
+        occupancy.full_until = full.then(|| Instant::now() + POLL_INTERVAL);
+    }
+
+    pub(super) fn has_turn(&self, id: &str) -> bool {
+        self.occupancy()
+            .waiting
+            .front()
+            .is_none_or(|first| first == id)
+    }
+
+    pub(super) fn leave_queue(&self, id: &str) {
+        let mut occupancy = self.occupancy();
+        occupancy.waiting.retain(|job| job != id);
+        if occupancy.waiting.is_empty() {
+            occupancy.full_until = None;
+        }
+    }
+
+    /// An unreachable worker no longer has known capacity. Let each waiter
+    /// establish availability within its own probe budget.
+    pub(super) fn forget_occupancy(&self) {
+        *self.occupancy() = Occupancy::default();
     }
 
     /// Connects, or reuses a live connection. Without a deadline of its own the

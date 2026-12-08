@@ -1092,6 +1092,97 @@ fn waiting_jobs_share_the_answer_of_a_full_worker() {
     assert!(!ask().0.is_empty() && !ask().0.is_empty());
 }
 
+#[test]
+fn a_new_job_cannot_take_the_slot_an_older_job_is_waiting_for() {
+    let worker_full = Arc::new(AtomicBool::new(true));
+    let first = Endpoint::new({
+        let worker_full = worker_full.clone();
+        Arc::new(move |_| one_slot(worker_full.load(Ordering::SeqCst)))
+    });
+    let second = Endpoint::new(Arc::new(|_| one_slot(false)));
+    let dir = scratch();
+    let coordinator = coordinator(
+        &dir.path().join("state"),
+        vec![
+            worker_config("first", &first.socket_text(), &[]),
+            worker_config("second", &second.socket_text(), &[]),
+        ],
+    );
+    let old_source = Source::new();
+    let mut older = Record {
+        request: old_source.request(&["true"]),
+        ..Record::default()
+    };
+    older.request.spec.workers = vec!["first".into()];
+    let (options, busy) =
+        block_on(coordinator.candidates(&background(), &older, &mut Seen::default())).unwrap();
+    assert!(options.is_empty() && busy);
+
+    worker_full.store(false, Ordering::SeqCst);
+    let new_source = Source::new();
+    let newer = Record {
+        request: new_source.request(&["true"]),
+        ..Record::default()
+    };
+    let (options, _) =
+        block_on(coordinator.candidates(&background(), &newer, &mut Seen::default())).unwrap();
+    let workers: Vec<_> = options
+        .iter()
+        .map(|candidate| candidate.transport.config.name.as_str())
+        .collect();
+    assert_eq!(workers, ["second"]);
+
+    wait_for("the older job to see the free slot", || {
+        !block_on(coordinator.candidates(&background(), &older, &mut Seen::default()))
+            .unwrap()
+            .0
+            .is_empty()
+    });
+}
+
+#[test]
+fn canceling_the_oldest_waiter_releases_its_worker_turn() {
+    let probes = Arc::new(AtomicUsize::new(0));
+    let full = Arc::new(AtomicBool::new(true));
+    let endpoint = Endpoint::new({
+        let (probes, full) = (probes.clone(), full.clone());
+        Arc::new(move |_| {
+            probes.fetch_add(1, Ordering::SeqCst);
+            one_slot(full.load(Ordering::SeqCst))
+        })
+    });
+    let dir = scratch();
+    let coordinator = coordinator(
+        &dir.path().join("state"),
+        vec![worker_config("worker", &endpoint.socket_text(), &[])],
+    );
+    let old_source = Source::new();
+    let old_request = old_source.request(&["true"]);
+    block_on(coordinator.submit(&coordinator.context, &old_request)).unwrap();
+    // By the second probe the monitor has already recorded that it is waiting.
+    wait_for("the oldest waiter to poll again", || {
+        probes.load(Ordering::SeqCst) >= 2
+    });
+    let new_source = Source::new();
+    let newer = Record {
+        request: new_source.request(&["true"]),
+        ..Record::default()
+    };
+    let (options, busy) =
+        block_on(coordinator.candidates(&background(), &newer, &mut Seen::default())).unwrap();
+    assert!(options.is_empty() && busy);
+
+    let canceled = block_on(coordinator.cancel(&background(), &old_request.id)).unwrap();
+    assert_eq!(canceled.state, "canceled");
+    full.store(false, Ordering::SeqCst);
+    wait_for("the next waiter to see the free slot", || {
+        !block_on(coordinator.candidates(&background(), &newer, &mut Seen::default()))
+            .unwrap()
+            .0
+            .is_empty()
+    });
+}
+
 /// A worker's health with one slot.
 fn one_slot(busy: bool) -> Response {
     Response::json(&Health {
