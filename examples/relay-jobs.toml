@@ -19,3 +19,9 @@ exclude = ["node_modules/", ".venv/", "bin/", ".tmp/", "__pycache__/"]
 # requires = ["cargo"]
 # exclude = ["target/"]
 # artifacts = ["target/release/my-cli"]
+
+# Run with `relay-jobs job run container-test` on a Linux worker with
+# docker_socket configured and the image already present.
+# [jobs.container-test]
+# docker_image = "debian:bookworm-slim"
+# command = ["/bin/pwd"]

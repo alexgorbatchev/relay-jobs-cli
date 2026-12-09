@@ -1,7 +1,7 @@
 //! The supervisor that runs one prepared command exactly once.
 
 use super::{
-    artifacts, backend,
+    artifacts, backend, docker,
     model::{
         CANCELED, CANCELED_EXIT, CANCELING, FAILED, INFRASTRUCTURE_EXIT, RUNNING, Record, STARTING,
         SUCCEEDED, valid_id,
@@ -36,7 +36,18 @@ pub fn execute(context: &Context, store: &Store, id: &str) -> Result<()> {
     record.state = RUNNING.into();
     store.put(&record)?;
     drop(lock);
-    let (code, failure) = backend::run_command(context, store, &record);
+    let (code, failure) = if let Some(image) = &record.request.spec.docker_image {
+        let result = docker::run(context, store, &record, image);
+        // Cancellation can interrupt Docker cleanup. Leave the receipt
+        // nonterminal so the worker reconciles it after this supervisor exits.
+        context.check()?;
+        match result {
+            Ok(code) => (code, None),
+            Err(error) => infrastructure_failure(error),
+        }
+    } else {
+        backend::run_command(context, store, &record)
+    };
     let outputs = if failure.is_none() && context.error().is_none() {
         artifacts::capture(context, store, &record)
     } else {
@@ -86,13 +97,8 @@ impl Prepared {
 }
 
 pub fn prepare_command(record: &Record) -> Result<Prepared> {
-    let workspace = Path::new(&record.workspace);
+    let (_, directory) = workspace_directory(record)?;
     let spec = &record.request.spec;
-    let directory = paths::resolve_symlinks(&paths::clean(&workspace.join(&spec.cwd)))?;
-    let root = paths::resolve_symlinks(workspace)?;
-    if !directory.starts_with(&root) {
-        return Err(Error::new("cwd escapes workspace"));
-    }
     let search = spec
         .env
         .get("PATH")
@@ -100,6 +106,17 @@ pub fn prepare_command(record: &Record) -> Result<Prepared> {
         .unwrap_or_else(paths::search_path);
     let program = resolve_executable(OsStr::new(&spec.command[0]), &directory, &search)?;
     Ok(Prepared { directory, program })
+}
+
+pub(super) fn workspace_directory(record: &Record) -> Result<(PathBuf, PathBuf)> {
+    let workspace = Path::new(&record.workspace);
+    let directory =
+        paths::resolve_symlinks(&paths::clean(&workspace.join(&record.request.spec.cwd)))?;
+    let root = paths::resolve_symlinks(workspace)?;
+    if !directory.starts_with(&root) {
+        return Err(Error::new("cwd escapes workspace"));
+    }
+    Ok((root, directory))
 }
 
 /// Resolves a program with the job's own directory and search path rather than

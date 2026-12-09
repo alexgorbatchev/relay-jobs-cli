@@ -338,9 +338,35 @@ socket = "coordinator.sock"
 
 Those relative paths resolve beside the config file. A custom state path also determines the default socket when `paths.socket` and `--socket` are absent. Use distinct files or overrides when hosting a worker and coordinator on the same machine.
 
-Retention uses duration strings such as `24h`, `30m`, or `1h30m`, with the units `h`, `m`, `s`, `ms`, `us`, and `ns`; there is no day unit. Periods must be nonnegative; interval must be positive. Named project jobs support `command`, `cwd`, `env`, `exclude`, `requires`, `workers`, `labels`, `platform`, `unavailable`, and `artifacts`. `cwd` must stay inside the source directory. CLI overrides replace the corresponding project settings.
+Retention uses duration strings such as `24h`, `30m`, or `1h30m`, with the units `h`, `m`, `s`, `ms`, `us`, and `ns`; there is no day unit. Periods must be nonnegative; interval must be positive. Named project jobs support `command`, `cwd`, `env`, `exclude`, `requires`, `workers`, `labels`, `platform`, `unavailable`, `artifacts`, and `docker_image`. `cwd` must stay inside the source directory. CLI overrides replace the corresponding project settings.
 
 For a platform-specific job, the coordinator considers only workers that report the requested OS and satisfy the other job filters. Workers without platform reporting remain eligible for unrestricted jobs. If no worker on the requested platform is reachable, `--unavailable local` can run the job only when the coordinator uses that platform. The CLI, coordinator, and eligible workers must support platform selection to use it. Agent-mode worker listings include `health.platform` when the worker reports it.
+
+## Managed Docker on Linux
+
+Set `docker_socket` in the Linux worker's user configuration and restart the worker:
+
+```toml
+[worker]
+slots = 2
+docker_socket = "/var/run/docker.sock"
+```
+
+The worker account must be able to connect to that local Unix socket. Use Docker CLI and Engine 20.10 or newer and preload the image on each eligible worker. Relay Jobs uses the configured socket regardless of the user's Docker context. `AGENT=1 relay-jobs worker list` reports `health.managed_docker: true` when enabled. This reports configuration and CLI support. The engine and image are checked when a managed job starts.
+
+Select an image in the project's `relay-jobs.toml`, then submit the job with `relay-jobs job run container-test`:
+
+```toml
+[jobs.container-test]
+docker_image = "debian:bookworm-slim"
+command = ["/bin/pwd"]
+```
+
+The command replaces the image entrypoint and arguments. Relay Jobs binds the synchronized workspace at `/workspace`, applies the job's workspace-relative `cwd` and explicit `env`, and collects logs and declared workspace artifacts as for native jobs. With a rootful engine the command uses the worker's numeric UID and GID. With the worker account's rootless engine it uses container UID and GID 0, which map to that account. The image must support the resulting permissions and working directory. `requires` still checks executables on the worker host.
+
+A managed job requires an enabled Linux worker and disallows local fallback. Relay Jobs removes its container on exit, cancellation, or loss of the client or supervisor. While the original engine cannot confirm removal, the job and its slot remain reserved, including after a worker restart. Restore access to the same engine and keep the worker's state directory intact so cleanup can resume. An interrupted create can leave a stopped container that worker maintenance removes if it appears after the initial check.
+
+Upgrade the submitting CLI, coordinator, and target workers before enabling managed jobs. Native jobs and existing receipts remain compatible. Drain managed jobs before downgrading. Workloads with direct access to any Docker daemon can launch additional containers outside this lifecycle. Managed mode is for trusted jobs and images.
 
 # Recovery
 

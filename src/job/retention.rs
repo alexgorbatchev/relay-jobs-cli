@@ -164,6 +164,15 @@ impl Worker {
                 }
                 continue;
             }
+            if record.request.spec.docker_image.is_some()
+                && let Err(error) = super::docker::cleanup_late_create(
+                    &context.timeout(self.probe_timeout),
+                    &self.store,
+                    id,
+                )
+            {
+                result.fail(error.context(format!("reconcile late Docker create {id}")));
+            }
             if !record.logs_collected || !expired(record.updated, now, self.retention.logs) {
                 continue;
             }

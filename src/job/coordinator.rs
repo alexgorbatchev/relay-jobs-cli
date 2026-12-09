@@ -296,12 +296,19 @@ impl Coordinator {
                     if error.api_status().is_some() {
                         transport.leave_queue(record.id());
                         misconfigured.push(error.message().to_owned());
+                    } else if spec.docker_image.is_some() && seen.0.contains(name) {
+                        // A worker can restart while both slots remain owned.
+                        // Keep waiting for a worker that already matched this job.
+                        busy = true;
                     } else {
                         transport.forget_occupancy();
                         busy |= error.is(Kind::Exhausted);
                     }
                 }
                 Ok(Some(health)) if !spec.matches_platform(&health.platform) => {
+                    transport.leave_queue(record.id());
+                }
+                Ok(Some(health)) if spec.docker_image.is_some() && !health.managed_docker => {
                     transport.leave_queue(record.id());
                 }
                 Ok(Some(health)) => {
@@ -340,7 +347,10 @@ impl Coordinator {
                 .cmp(&rank(&b.health))
                 .then_with(|| a.transport.config.name.cmp(&b.transport.config.name))
         });
-        if available.is_empty() && !misconfigured.is_empty() {
+        if available.is_empty()
+            && !misconfigured.is_empty()
+            && !(spec.docker_image.is_some() && busy)
+        {
             return Err(Error::new(format!(
                 "worker configuration: {}",
                 misconfigured.join("; ")
@@ -380,7 +390,8 @@ impl Coordinator {
                     // A reservation cannot execute; another reachable worker may
                     // accept it safely.
                     None => {
-                        busy |= error.is(Kind::Exhausted);
+                        busy |=
+                            record.request.spec.docker_image.is_some() || error.is(Kind::Exhausted);
                         continue;
                     }
                 },
@@ -428,6 +439,11 @@ impl Coordinator {
         }
         if record.request.spec.unavailable == "local" {
             return self.assign_local(context, record).await;
+        }
+        if record.request.spec.docker_image.is_some() {
+            return Err(Error::new(
+                "no reachable Linux worker advertises managed Docker",
+            ));
         }
         if let Some(platform) = &record.request.spec.platform {
             return Err(Error::new(format!(

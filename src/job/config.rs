@@ -37,6 +37,8 @@ pub struct PathConfig {
 pub struct WorkerSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slots: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub docker_socket: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -141,7 +143,10 @@ impl Shaped for Config {
                 ("socket", Shape::Leaf),
             ]),
         ),
-        ("worker", Shape::Object(&[("slots", Shape::Leaf)])),
+        (
+            "worker",
+            Shape::Object(&[("slots", Shape::Leaf), ("docker_socket", Shape::Leaf)]),
+        ),
         (
             "retention",
             Shape::Object(&[
@@ -177,6 +182,16 @@ pub fn read_config(path: &Path) -> Result<Config> {
     let config: Config = json::read_toml(path)?;
     if config.worker.slots.is_some_and(|slots| slots < 1) {
         return Err(Error::new("worker.slots must be positive"));
+    }
+    if config
+        .worker
+        .docker_socket
+        .as_ref()
+        .is_some_and(String::is_empty)
+    {
+        return Err(Error::new(
+            "worker.docker_socket must be a nonempty Unix socket path",
+        ));
     }
     config.coordinator.timeout()?;
     config.retention.resolve(Retention::default())?;

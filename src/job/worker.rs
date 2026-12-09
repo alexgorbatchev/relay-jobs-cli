@@ -4,15 +4,16 @@ use super::{
     backend,
     config::Retention,
     cpu::CpuUsage,
+    docker::{self, Engine},
     model::{
         CANCELED, CANCELED_EXIT, CANCELING, Health, INFRASTRUCTURE_EXIT, LOST, PREPARED, PROTOCOL,
         RUNNING, Record, Request, STARTING, valid_id, workspace_key,
     },
     server::{self, Handler, Response},
-    store::Store,
+    store::{Lock, Store},
 };
 use crate::{
-    context::{Context, block_on, runtime},
+    context::{Context, block_on, blocking, runtime},
     duration::Span,
     error::{Error, Kind, Result},
     paths,
@@ -50,6 +51,7 @@ pub struct Worker {
     reservations: Mutex<Option<BTreeSet<String>>>,
     checked: Mutex<HashMap<String, Instant>>,
     cpu: CpuUsage,
+    docker: Option<Engine>,
 }
 
 /// Held while reservations are read and made.
@@ -70,7 +72,13 @@ impl Worker {
             reservations: Mutex::new(None),
             checked: Mutex::new(HashMap::new()),
             cpu: CpuUsage::default(),
+            docker: None,
         }
+    }
+
+    pub fn enable_docker(&mut self, context: &Context, socket: PathBuf) -> Result<()> {
+        self.docker = Some(docker::configure(context, &self.search, socket)?);
+        Ok(())
     }
 
     pub fn reservations(&self) -> Reservations<'_> {
@@ -135,6 +143,11 @@ impl Worker {
             Err(error) if !error.is(Kind::NotFound) => return Err(error),
             Err(_) => {}
         }
+        let engine = match (&request.spec.docker_image, &self.docker) {
+            (Some(_), Some(engine)) if native == "linux" && !self.local => Some(engine),
+            (Some(_), _) => return Err(Error::api(422, "worker does not support managed Docker")),
+            _ => None,
+        };
         let workspace = self.workspace(request);
         let workspace_text = workspace.to_string_lossy().into_owned();
         let _guard = self
@@ -172,6 +185,9 @@ impl Worker {
             sync_rsync: self.rsync.clone(),
             ..Record::default()
         };
+        if let Some(engine) = engine {
+            docker::reserve(&self.store, record.id(), engine)?;
+        }
         self.store.put(&record)?;
         active
             .get_or_insert_default()
@@ -271,6 +287,9 @@ impl Worker {
         }
         backend::reap_execution(&probe, &self.store, id)
             .map_err(|error| probe_error(&probe, error).context("stop orphaned command"))?;
+        if !self.clean_container(context, &mut record)? {
+            return Ok(record);
+        }
         if record.state == CANCELING {
             record.finish(CANCELED, CANCELED_EXIT);
         } else {
@@ -309,9 +328,36 @@ impl Worker {
         }
         let _lock = self.store.record_lock(id)?;
         let mut record = self.store.get(id)?;
+        if !record.terminal() && !self.clean_container(context, &mut record)? {
+            // The coordinator treats a successful cancel reply as terminal.
+            return Err(Error::api(503, &record.error));
+        }
         record.finish(CANCELED, CANCELED_EXIT);
+        if record.request.spec.docker_image.is_some() {
+            record.error.clear();
+        }
         self.store.put(&record)?;
         Ok(record)
+    }
+
+    /// Runs with the receipt locked after the native unit has stopped.
+    fn clean_container(&self, context: &Context, record: &mut Record) -> Result<bool> {
+        if record.request.spec.docker_image.is_none() {
+            return Ok(true);
+        }
+        let cleanup = context.timeout(self.probe_timeout);
+        let result = Lock::try_acquire(&self.store.path(record.id(), "execution.lock"))
+            .and_then(|_supervisor| docker::cleanup(&cleanup, &self.store, record.id()));
+        if let Err(error) = result {
+            let message = format!("managed Docker cleanup pending: {error}");
+            if record.error != message {
+                record.error = message;
+                self.store.put(record)?;
+            }
+            return Ok(false);
+        }
+        record.error.clear();
+        Ok(true)
     }
 
     pub fn health(&self, context: &Context, source: &str, requires: &[&str]) -> Result<Health> {
@@ -323,10 +369,15 @@ impl Worker {
             protocol: PROTOCOL,
             slots: self.slots,
             platform: std::env::consts::OS.into(),
+            managed_docker: self.docker.is_some(),
             ..Health::default()
         };
         for record in records {
-            if !self.status(context, record.id())?.terminal() {
+            // Managed cleanups may wait for Docker. Count their durable
+            // reservations without spending the health probe budget on them.
+            if record.request.spec.docker_image.is_some()
+                || !self.status(context, record.id())?.terminal()
+            {
                 health.busy += 1;
             }
         }
@@ -341,6 +392,49 @@ impl Worker {
             .map(|name| (*name).to_owned())
             .collect();
         Ok(health)
+    }
+
+    async fn reconcile_containers(self: Arc<Self>, context: Context) {
+        loop {
+            let (worker, pass) = (self.clone(), context.clone());
+            blocking(move || {
+                let records = {
+                    let mut active = worker.reservations();
+                    worker.active_records(&mut active)
+                };
+                let result = records.and_then(|records| {
+                    for record in records {
+                        pass.check()?;
+                        if record.request.spec.docker_image.is_some()
+                            && let Err(error) =
+                                worker.status(&pass.timeout(worker.probe_timeout), record.id())
+                        {
+                            crate::log::warn(
+                                "managed Docker reconciliation",
+                                &[("error", error.message())],
+                            );
+                        }
+                    }
+                    Ok(())
+                });
+                if let Err(error) = result
+                    && pass.error().is_none()
+                {
+                    crate::log::warn(
+                        "managed Docker reconciliation",
+                        &[("error", error.message())],
+                    );
+                }
+            })
+            .await;
+            if context
+                .run(tokio::time::sleep(CHECK_INTERVAL))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
     }
 }
 
@@ -421,6 +515,7 @@ pub fn serve(context: &Context, socket: &Path, worker: &Arc<Worker>) -> Result<(
     worker.retention.validate()?;
     let context = context.child();
     let mut sampler = None;
+    let mut reconciler = None;
     let cleaner = worker.clone();
     let result = super::retention::serve_maintained(
         &context,
@@ -428,6 +523,19 @@ pub fn serve(context: &Context, socket: &Path, worker: &Arc<Worker>) -> Result<(
         worker.retention.interval,
         &handler(worker).into(),
         || {
+            let managed = worker.docker.is_some()
+                || (cfg!(target_os = "linux")
+                    && worker
+                        .active_records(&mut worker.reservations())
+                        .is_ok_and(|records| {
+                            records
+                                .iter()
+                                .any(|record| record.request.spec.docker_image.is_some())
+                        }));
+            if managed {
+                reconciler =
+                    Some(runtime().spawn(worker.clone().reconcile_containers(context.clone())));
+            }
             let (context, worker) = (context.clone(), worker.clone());
             sampler = Some(runtime().spawn(async move { worker.cpu.sample(&context).await }));
             Ok(())
@@ -437,6 +545,9 @@ pub fn serve(context: &Context, socket: &Path, worker: &Arc<Worker>) -> Result<(
     context.cancel();
     if let Some(sampler) = sampler {
         let _ = block_on(sampler);
+    }
+    if let Some(reconciler) = reconciler {
+        let _ = block_on(reconciler);
     }
     result
 }

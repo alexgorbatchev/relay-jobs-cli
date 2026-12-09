@@ -4,7 +4,7 @@ description: Use when submitting remote commands, configuring workers, retrievin
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-22 22:15
-  last_modified: 2026-12-08 15:21
+  last_modified: 2026-12-09 10:41
   status: current
 ---
 
@@ -169,6 +169,16 @@ requires = ["just"]
 Set `artifacts` to a list of regular files relative to the workspace root. The default is empty. Use literal paths without symlinks, `.` or `..` components. The worker captures each file after the command exits, including files from failed tests. Missing files appear as unavailable in the result.
 
 Additional job fields: `env` is a string map; `cwd` is a relative directory inside the synchronized workspace; `labels` and `requires` constrain scheduling. Local fallback uses the original source directory and requires its own toolchain/dependencies. Sync failures and configuration errors fail explicitly.
+
+### Managed Docker
+
+Set `docker_image` on a named project job and submit it with `relay-jobs job run <name>`. API clients can set the same field in the job spec. An omitted image runs the command natively. Managed jobs require a Linux worker with `[worker] docker_socket` set to a local Unix socket path. Relative paths resolve beside the worker config. The worker account needs access to that socket and Docker CLI and Engine 20.10 or newer. Preload the requested image. `AGENT=1 relay-jobs worker list` includes `health.managed_docker: true` for enabled workers. Engine and image access are checked at launch.
+
+The command replaces the image entrypoint and arguments. The workspace is writable at `/workspace`. `cwd` resolves within it, `env` sets explicit container environment variables, and `artifacts` are collected from the workspace. `requires` still filters by host executables. The process uses the worker's numeric UID and GID on a rootful engine and container UID and GID 0 on the worker's rootless engine. Choose an image that supports that identity. Managed jobs cannot use macOS workers or local fallback.
+
+Relay Jobs removes its container on completion, cancellation, or loss of the client or supervisor. If cleanup cannot be verified on the original Docker engine, the job and slot remain reserved across worker restarts. Restore access to that engine and retain the worker state directory to resume cleanup. Maintenance also checks for stopped containers from late create replies. Direct daemon access by a workload is outside this contract.
+
+Upgrade the CLI, coordinator and selected workers before submitting managed jobs. Existing native receipts remain readable. Drain managed jobs before downgrading.
 
 ## `relay-jobs job list`
 

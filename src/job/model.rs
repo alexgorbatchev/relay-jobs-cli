@@ -119,6 +119,8 @@ pub struct Spec {
     pub platform: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub docker_image: Option<String>,
 }
 
 const STRINGS: Shape = Shape::List(&Shape::Leaf);
@@ -135,12 +137,15 @@ impl Spec {
         ("unavailable", Shape::Leaf),
         ("platform", Shape::Leaf),
         ("artifacts", STRINGS),
+        ("docker_image", Shape::Leaf),
     ]);
 
     pub(super) fn matches_platform(&self, platform: &str) -> bool {
-        self.platform
-            .as_deref()
-            .is_none_or(|required| required == platform)
+        (self.docker_image.is_none() || platform == "linux")
+            && self
+                .platform
+                .as_deref()
+                .is_none_or(|required| required == platform)
     }
 }
 
@@ -205,6 +210,19 @@ impl Request {
         }
         if spec.command.iter().any(|argument| argument.contains('\0')) {
             return Err(Error::new("command contains NUL"));
+        }
+        if let Some(image) = &spec.docker_image {
+            if image.is_empty()
+                || image.starts_with('-')
+                || image.contains(['\0', ' ', '\t', '\n', '\r'])
+            {
+                return Err(Error::new("docker_image must be a Docker image reference"));
+            }
+            if spec.platform.as_deref() == Some("macos") || spec.unavailable == "local" {
+                return Err(Error::new(
+                    "managed Docker requires a Linux worker and disallows local fallback",
+                ));
+            }
         }
         if spec
             .exclude
@@ -346,6 +364,8 @@ pub struct Health {
     pub cpu_percent: Option<u8>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub managed_docker: bool,
 }
 
 impl Shaped for Health {
@@ -357,6 +377,7 @@ impl Shaped for Health {
         ("platform", Shape::Leaf),
         ("cpu_percent", Shape::Leaf),
         ("missing", STRINGS),
+        ("managed_docker", Shape::Leaf),
     ]);
 }
 

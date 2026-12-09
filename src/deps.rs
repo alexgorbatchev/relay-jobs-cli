@@ -23,12 +23,39 @@ const RSYNC: &str = "rsync";
 /// Source synchronization requires `--protect-args` and `--delete-delay`.
 const RSYNC_MINIMUM: &str = "3.0.0";
 const RSYNC_URL: &str = "https://rsync.samba.org";
+const DOCKER: &str = "docker";
+const DOCKER_MINIMUM: &str = "20.10.0";
 
 /// A verified rsync and the search path that finds it first.
 #[derive(Debug)]
 pub struct Tools {
     pub search: OsString,
     pub rsync: PathBuf,
+}
+
+/// Managed Docker is opt-in, so native services need no Docker installation.
+pub fn docker(context: &Context, search: &OsStr) -> Result<PathBuf> {
+    let executable = paths::look_path(OsStr::new(DOCKER), search)?;
+    let context = context.timeout(std::time::Duration::from_secs(5));
+    let output = crate::process::output(
+        &context,
+        DOCKER,
+        &["--version"],
+        search,
+        crate::process::Capture::Stdout,
+    );
+    output.result.as_ref().map_err(Clone::clone)?;
+    let text = output.text();
+    let version = text
+        .strip_prefix("Docker version ")
+        .and_then(|value| value.split_once(','))
+        .map_or("", |(version, _)| version);
+    compare_versions(version, DOCKER_MINIMUM).map_err(|_| {
+        Error::new(format!(
+            "managed Docker requires Docker CLI {DOCKER_MINIMUM} or newer"
+        ))
+    })?;
+    Ok(executable)
 }
 
 /// openrsync reports its upstream compatibility level on a later line, which

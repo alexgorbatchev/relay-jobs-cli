@@ -10,6 +10,7 @@ pub mod coordinator;
 mod cpu;
 pub mod diagnostic;
 mod dispatch;
+mod docker;
 pub mod execution;
 pub mod logs;
 pub mod model;

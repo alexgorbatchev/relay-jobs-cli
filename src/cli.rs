@@ -347,6 +347,12 @@ fn serve_worker(session: &mut Session, parsed: &Parsed) -> Result<()> {
     worker.rsync = tools.rsync.to_string_lossy().into_owned();
     worker.retention = settings.retention;
     worker.search = tools.search;
+    if let Some(socket) = &settings.config.worker.docker_socket {
+        worker.enable_docker(
+            &session.context,
+            crate::job::config::resolve_config_path(socket, &settings.paths.config)?,
+        )?;
+    }
     worker::serve(&session.context, &settings.paths.socket, &Arc::new(worker))
 }
 

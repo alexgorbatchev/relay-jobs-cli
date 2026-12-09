@@ -11,6 +11,8 @@ worker_timeout = "1s"
 
 [worker]
 slots = 2
+# Optional on Linux: enable managed jobs on this local Docker engine.
+# docker_socket = "/var/run/docker.sock"
 
 [retention]
 logs = "168h"
