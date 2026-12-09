@@ -4,7 +4,7 @@ description: Use when submitting remote commands, configuring workers, retrievin
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-22 22:15
-  last_modified: 2026-12-09 10:41
+  last_modified: 2026-12-09 10:51
   status: current
 ---
 
@@ -178,7 +178,7 @@ The command replaces the image entrypoint and arguments. The workspace is writab
 
 Relay Jobs removes its container on completion, cancellation, or loss of the client or supervisor. If cleanup cannot be verified on the original Docker engine, the job and slot remain reserved across worker restarts. Restore access to that engine and retain the worker state directory to resume cleanup. Maintenance also checks for stopped containers from late create replies. Direct daemon access by a workload is outside this contract.
 
-Upgrade the CLI, coordinator and selected workers before submitting managed jobs. Existing native receipts remain readable. Drain managed jobs before downgrading.
+Upgrade the CLI, coordinator and selected workers before submitting managed jobs. Existing native receipts remain readable. Older binaries reject managed Docker settings and receipts, including receipts for finished jobs. To roll back after adopting managed Docker, drain managed jobs with v1.3.0, then use compatible configuration and restore pre-feature state or start with separate state. Retain the v1.3.0 state for its receipts and results.
 
 ## `relay-jobs job list`
 

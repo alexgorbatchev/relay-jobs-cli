@@ -366,7 +366,7 @@ The command replaces the image entrypoint and arguments. Relay Jobs binds the sy
 
 A managed job requires an enabled Linux worker and disallows local fallback. Relay Jobs removes its container on exit, cancellation, or loss of the client or supervisor. While the original engine cannot confirm removal, the job and its slot remain reserved, including after a worker restart. Restore access to the same engine and keep the worker's state directory intact so cleanup can resume. An interrupted create can leave a stopped container that worker maintenance removes if it appears after the initial check.
 
-Upgrade the submitting CLI, coordinator, and target workers before enabling managed jobs. Native jobs and existing receipts remain compatible. Drain managed jobs before downgrading. Workloads with direct access to any Docker daemon can launch additional containers outside this lifecycle. Managed mode is for trusted jobs and images.
+Upgrade the submitting CLI, coordinator, and target workers before enabling managed jobs. Native jobs and existing receipts remain compatible. Older binaries reject managed Docker settings and receipts, including receipts for finished jobs. To roll back after enabling this feature, first drain managed jobs with v1.3.0, then use compatible configuration and restore pre-feature state or start with separate state. Keep the v1.3.0 state if you need its receipts or results. Workloads with direct access to any Docker daemon can launch additional containers outside this lifecycle. Managed mode is for trusted jobs and images.
 
 # Recovery
 
