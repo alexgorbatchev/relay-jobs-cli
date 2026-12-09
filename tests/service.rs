@@ -234,7 +234,6 @@ fn detached_upgrade(paused: bool) {
         server::Response,
     };
     use std::{
-        io::Write,
         path::{Path, PathBuf},
         process::{Child, Command, Stdio},
         sync::{
@@ -339,9 +338,16 @@ esac
 
     // An ELF with trailing data still executes. Make the existing build differ
     // so this exercises the replacement path without depending on a download.
-    let mut previous = fs::OpenOptions::new().append(true).open(&target).unwrap();
-    previous.write_all(b"previous build").unwrap();
-    drop(previous);
+    // Write from another process so concurrent tests cannot inherit the file
+    // open for writing and prevent it from executing.
+    assert!(
+        Command::new("sh")
+            .args(["-c", r#"printf '%s' 'previous build' >> "$1""#, "sh"])
+            .arg(&target)
+            .status()
+            .unwrap()
+            .success()
+    );
     for role in ["coordinator", "worker"] {
         let socket = cli.path(&format!("{role}.sock"));
         let log = cli.path(&format!("{role}.log"));
