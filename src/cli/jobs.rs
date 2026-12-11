@@ -33,18 +33,22 @@ fn request(parsed: &Parsed, named: bool) -> Result<Request> {
         command: parsed.operands.iter().map(lossy).collect(),
         ..Spec::default()
     };
-    if named {
+    let display_name = if named {
         let [name] = &spec.command[..] else {
             return Err(Error::new("one job name required"));
         };
         let file = parsed.text("project").unwrap_or("relay-jobs.toml".as_ref());
         let file = paths::join(&source, file.to_string_lossy().trim_start_matches('/'));
         let mut project: Project = json::read_toml(&file)?;
+        let name = name.clone();
         spec = project
             .jobs
-            .remove(name)
+            .remove(&name)
             .ok_or_else(|| Error::new(format!("unknown job {name:?}")))?;
-    }
+        Some(name)
+    } else {
+        None
+    };
     if let Some(policy) = parsed.string("unavailable") {
         spec.unavailable = policy;
     }
@@ -76,6 +80,7 @@ fn request(parsed: &Parsed, named: bool) -> Result<Request> {
     let request = Request {
         id,
         source: source.to_string_lossy().into_owned(),
+        display_name,
         spec,
     };
     request.validate()?;

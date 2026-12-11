@@ -4,7 +4,7 @@ description: Use when submitting remote commands, configuring workers, retrievin
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-22 22:15
-  last_modified: 2026-12-09 10:51
+  last_modified: 2026-12-11 12:31
   status: current
 ---
 
@@ -147,6 +147,8 @@ Submit literal executable arguments after `--`. Generate an ID before submission
 Synchronization checksums files, updates modes, and deletes removed source files. `.git/` is always excluded. Specify dependency/cache exclusions explicitly; do not copy host-built dependencies to another platform. Source reads must remain stable during synchronization; this tool does not freeze files edited concurrently. Each source directory has a distinct workspace identity. Worker reservation spans sync and execution. The coordinator retries a dropped connection to the same worker for up to 25 seconds per source-sync reservation renewal.
 
 Follow preserves separate binary stdout/stderr, with no cross-stream ordering guarantee. Exit status is the command's status, 130 for canceled jobs, 125 for infrastructure failure or lost execution, and 1 for CLI/API errors. SIGINT/SIGTERM/SIGHUP requests cancellation; an unconfirmed cancellation prints recovery instructions. Detached jobs continue when the client exits. Logs expire under the service's retention policy; receipts persist.
+
+Native jobs publish a private running-workload annotation for SysWatch on the execution host. It carries the source directory's basename and the configured job name or, for `job exec`, the executable basename. Protocol 3 carries the configured name to workers. Drain running jobs before upgrading the CLI, coordinator, and workers together.
 
 ## `relay-jobs job run <name>`
 

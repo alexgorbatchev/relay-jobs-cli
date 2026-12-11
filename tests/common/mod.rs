@@ -261,6 +261,7 @@ impl Source {
         Request {
             id: new_id(),
             source: self.path().to_str().unwrap().to_owned(),
+            display_name: None,
             spec: Spec {
                 command: command.iter().map(|part| (*part).to_owned()).collect(),
                 ..Spec::default()

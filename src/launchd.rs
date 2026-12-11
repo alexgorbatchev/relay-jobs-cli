@@ -6,6 +6,7 @@ use crate::error::{Error, Result};
 pub struct State {
     pub exists: bool,
     pub active: bool,
+    pub pid: Option<u32>,
     /// The exit code, once the job has exited.
     pub exit_code: Option<i32>,
 }
@@ -16,6 +17,7 @@ pub fn parse_state(output: &str) -> Result<State> {
     let mut state = State {
         exists: true,
         active: true,
+        pid: None,
         exit_code: None,
     };
     let mut direct = None;
@@ -33,6 +35,7 @@ pub fn parse_state(output: &str) -> Result<State> {
             continue;
         };
         match key {
+            "pid" => state.pid = value.parse().ok(),
             "state" => {
                 found = true;
                 state.active = value != "not running" && value != "exited";
@@ -242,6 +245,7 @@ mod tests {
                     State {
                         exists: true,
                         active,
+                        pid: None,
                         exit_code: code
                     }
                 );

@@ -31,7 +31,7 @@ pub const CANCELED_EXIT: i32 = 130;
 /// The exit code of an infrastructure failure.
 pub const INFRASTRUCTURE_EXIT: i32 = 125;
 
-pub const PROTOCOL: i64 = 2;
+pub const PROTOCOL: i64 = 3;
 pub(crate) const PLATFORMS: [&str; 2] = ["linux", "macos"];
 pub const POLL_INTERVAL: Duration = Duration::from_millis(25);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -165,6 +165,8 @@ fn list_or_null<S: Serializer>(list: &[String], serializer: S) -> Result<S::Ok, 
 pub struct Request {
     pub id: String,
     pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub spec: Spec,
 }
 
@@ -172,6 +174,7 @@ impl Shaped for Request {
     const SHAPE: Shape = Shape::Object(&[
         ("id", Shape::Leaf),
         ("source", Shape::Leaf),
+        ("display_name", Shape::Leaf),
         ("spec", Spec::FIELDS),
     ]);
 }
@@ -294,6 +297,7 @@ impl Shaped for Record {
     const SHAPE: Shape = Shape::Object(&[
         ("id", Shape::Leaf),
         ("source", Shape::Leaf),
+        ("display_name", Shape::Leaf),
         ("spec", Spec::FIELDS),
         ("state", Shape::Leaf),
         ("worker", Shape::Leaf),
@@ -427,6 +431,7 @@ mod tests {
         Request {
             id: new_id(),
             source: "/src".into(),
+            display_name: None,
             spec: Spec {
                 command: vec!["true".into()],
                 ..Spec::default()
@@ -554,7 +559,7 @@ mod tests {
                 error: String::new()
             })
             .unwrap(),
-            r#"{"name":"w","health":{"protocol":2,"busy":0,"slots":0,"warm":false}}"#
+            r#"{"name":"w","health":{"protocol":3,"busy":0,"slots":0,"warm":false}}"#
         );
     }
 }

@@ -281,6 +281,16 @@ Set `[coordinator] worker_timeout = "1s"` in user TOML to configure the availabi
 | :--- | :--- | :--- | :--- |
 | `--project <file>` | — | `relay-jobs.toml` | Named-job TOML relative to source |
 
+Native runs publish a private workload annotation on the execution host so a
+compatible SysWatch can show the source directory's basename and the job's
+name. Ad hoc runs use the executable's basename for the name. Annotations
+omit the arguments and environment and are removed when execution ends
+normally. Managed Docker jobs appear under Docker in SysWatch.
+
+Named jobs carry their name in protocol 3. Drain running jobs before upgrading
+the CLI, coordinator, and workers together. The upgraded binaries can still
+read existing receipts.
+
 `relay-jobs job result <id>`
 
 | Flag | Short | Default | Description |

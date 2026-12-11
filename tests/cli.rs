@@ -212,7 +212,7 @@ fn jobs_run_with_exact_output_and_status() {
         &cluster.run(&["worker", "list"]),
         0,
         &format!(
-            "[{{\"name\":\"test\",\"health\":{{\"protocol\":2,\"busy\":1,\"slots\":2,\"warm\":false,\"platform\":\"{native}\"}}}}]\n"
+            "[{{\"name\":\"test\",\"health\":{{\"protocol\":3,\"busy\":1,\"slots\":2,\"warm\":false,\"platform\":\"{native}\"}}}}]\n"
         ),
         "",
     );
@@ -430,6 +430,7 @@ fn receipt(id: &str, state: &str, created: Timestamp, updated: Timestamp) -> Rec
         request: Request {
             id: id.repeat(32),
             source: "/src".into(),
+            display_name: None,
             spec: relay_jobs::job::model::Spec {
                 command: vec!["true".into()],
                 ..Default::default()
@@ -526,7 +527,7 @@ fn worker_listings_use_tables_or_json() {
     let cli = Cli::new();
     let home = cli.home.path().display().to_string();
     let workers = json!([
-        {"name": "build", "health": {"protocol": 2, "busy": 1, "slots": 2, "warm": true, "missing": [format!("{home}/go")]}},
+        {"name": "build", "health": {"protocol": 3, "busy": 1, "slots": 2, "warm": true, "missing": [format!("{home}/go")]}},
         {"name": "offline", "health": {}, "error": format!("open {home}/socket"), "future": true},
     ]);
     let api = Endpoint::new(replying(200, workers));
@@ -535,7 +536,7 @@ fn worker_listings_use_tables_or_json() {
     let table = out(&cli.run(&args));
     for line in [
         "│ WORKER  │ PROTOCOL │ SLOTS │ WARM │ MISSING TOOLS │ STATUS                     │",
-        "│ build   │ 2        │ 1/2   │ —    │ ~/go          │ unavailable                │",
+        "│ build   │ 3        │ 1/2   │ —    │ ~/go          │ unavailable                │",
         "│ offline │ —        │ —     │ —    │ —             │ unreachable: open ~/socket │",
     ] {
         assert!(table.lines().any(|printed| printed == line), "{table}");
@@ -543,7 +544,7 @@ fn worker_listings_use_tables_or_json() {
     let agent = out(&cli.agent(&args));
     assert_eq!(
         agent,
-        "[{\"name\":\"build\",\"health\":{\"protocol\":2,\"busy\":1,\"slots\":2,\"warm\":true,\"missing\":[\"~/go\"]}},{\"name\":\"offline\",\"health\":{\"protocol\":0,\"busy\":0,\"slots\":0,\"warm\":false},\"error\":\"open ~/socket\"}]\n"
+        "[{\"name\":\"build\",\"health\":{\"protocol\":3,\"busy\":1,\"slots\":2,\"warm\":true,\"missing\":[\"~/go\"]}},{\"name\":\"offline\",\"health\":{\"protocol\":0,\"busy\":0,\"slots\":0,\"warm\":false},\"error\":\"open ~/socket\"}]\n"
     );
     let empty = Endpoint::new(replying(200, json!(null)));
     let socket = empty.socket_text();
@@ -1026,7 +1027,7 @@ fn full_worker(socket: &Path) {
             std::thread::spawn(move || {
                 // A probe that ended early needs no answer.
                 let _ = stream.read(&mut [0; 4096]);
-                let body = r#"{"protocol":2,"busy":1,"slots":1,"warm":false}"#;
+                let body = r#"{"protocol":3,"busy":1,"slots":1,"warm":false}"#;
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
@@ -1388,6 +1389,59 @@ fn configured_paths_have_one_spelling() {
         "{}",
         out(&help)
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn named_native_run_publishes_live_annotation_on_worker() {
+    if !native_manager() {
+        return;
+    }
+    let cluster = Cluster::new(1);
+    fs::write(
+        cluster.source.path().join("relay-jobs.toml"),
+        r#"
+[jobs.integration]
+command = ["sh", "-c", "while [ ! -e finish ]; do sleep 0.05; done"]
+"#,
+    )
+    .unwrap();
+    let id = new_id();
+    let submitted = cluster.run(&[
+        "job",
+        "run",
+        "integration",
+        "--id",
+        &id,
+        "--detach",
+        "--source",
+        cluster.source(),
+    ]);
+    assert_eq!(code(&submitted), 0, "{submitted:?}");
+    let path = cluster
+        .worker
+        .dir
+        .path()
+        .join(format!("home/.cache/syswatch/workloads/{id}.json"));
+    wait_for("live workload annotation", || path.is_file());
+    let contents = fs::read(&path).unwrap();
+    let note: Value = serde_json::from_slice(&contents).unwrap();
+    assert_eq!(note["id"], id);
+    assert_eq!(note["title"], "integration");
+    assert_eq!(
+        note["project"],
+        cluster.source.path().file_name().unwrap().to_str().unwrap()
+    );
+    let pid = note["pid"].as_u64().unwrap();
+    assert!(Path::new(&format!("/proc/{pid}")).is_dir());
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    assert!(!String::from_utf8_lossy(&contents).contains("sleep"));
+    let record = cluster.worker.store.get(&id).unwrap();
+    assert_eq!(record.request.display_name.as_deref(), Some("integration"));
+    fs::write(Path::new(&record.workspace).join("finish"), b"").unwrap();
+    let completed = cluster.run(&["job", "result", &id, "--wait"]);
+    assert_eq!(code(&completed), 0, "{completed:?}");
+    assert!(!path.exists());
 }
 
 #[test]

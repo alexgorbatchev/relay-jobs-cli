@@ -188,6 +188,8 @@ fn start_and_wait(
     let path = store.path(record.id(), "command.plist");
     launchd::write(context, &path, spec)?;
     launchd::start(context, &path).1?;
+    let mut annotation = None;
+    let mut published_for = None;
     loop {
         let state = launchd::inspect(context, &spec.label)?;
         if !state.exists {
@@ -197,6 +199,13 @@ fn start_and_wait(
             && let Some(code) = state.exit_code
         {
             return Ok(code);
+        }
+        if let Some(pid) = state.pid
+            && published_for != Some(pid)
+        {
+            drop(annotation.take());
+            annotation = super::workload::Published::for_process(record, pid);
+            published_for = Some(pid);
         }
         if !context.sleep(INSPECT_INTERVAL) {
             return Err(context.error().unwrap_or_else(Error::canceled));

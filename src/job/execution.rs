@@ -46,6 +46,8 @@ pub fn execute(context: &Context, store: &Store, id: &str) -> Result<()> {
             Err(error) => infrastructure_failure(error),
         }
     } else {
+        #[cfg(target_os = "linux")]
+        let _annotation = super::workload::Published::for_process(&record, std::process::id());
         backend::run_command(context, store, &record)
     };
     let outputs = if failure.is_none() && context.error().is_none() {

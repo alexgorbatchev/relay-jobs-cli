@@ -176,6 +176,7 @@ mod tests {
             request: Request {
                 id: new_id(),
                 source: "/src".into(),
+                display_name: None,
                 spec: Spec {
                     command: vec!["true".into()],
                     ..Spec::default()
