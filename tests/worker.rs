@@ -1062,6 +1062,10 @@ fn a_refused_start_is_uncertain_and_not_retried() {
         worker.start(&background(), &request.id).unwrap().state,
         "starting"
     );
+    // The lost receipt keeps the reason.
+    let lost = worker.status(&background(), &request.id).unwrap();
+    assert_eq!(lost.state, "lost");
+    assert!(lost.error.ends_with(error.message()), "{}", lost.error);
 }
 
 #[test]
@@ -1089,6 +1093,46 @@ fn native_shim(dir: &std::path::Path, search: &std::ffi::OsStr, name: &str, scri
         &dir.join(name),
         &format!("#!/bin/sh\nREAL='{}'\n{script}", real.display()),
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_outlives_the_request_that_asked_for_it() {
+    if !native_manager() {
+        return;
+    }
+    let dir = scratch();
+    let launch = dir.path().join("launch");
+    let worker = test_worker_with(1, |worker, _| {
+        native_shim(
+            dir.path(),
+            &worker.search,
+            "systemd-run",
+            &format!(
+                "while [ ! -e '{}' ]; do sleep 0.02; done\nexec \"$REAL\" \"$@\"\n",
+                launch.display()
+            ),
+        );
+        worker.search = prepend(dir.path(), &worker.search);
+    });
+    let source = Source::new();
+    let request = source.request(&["true"]);
+    worker.prepare(&request).unwrap();
+    let caller = background();
+    std::thread::scope(|scope| {
+        let started = scope.spawn(|| worker.start(&caller, &request.id));
+        wait_for("the submission", || {
+            worker.store.get(&request.id).unwrap().state == "starting"
+        });
+        caller.cancel();
+        fs::write(&launch, "").unwrap();
+        started.join().unwrap().unwrap();
+    });
+    let record = wait(
+        || worker.status(&background(), &request.id),
+        &["succeeded", "lost"],
+    );
+    assert_eq!(record.state, "succeeded", "{}", record.error);
 }
 
 #[cfg(target_os = "linux")]

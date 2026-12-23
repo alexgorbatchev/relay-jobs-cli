@@ -34,6 +34,8 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Bounds the native query made while a job lock is held.
 pub const EXECUTION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long handing a job to the native supervisor may take on a busy host.
+const SUBMISSION_LIMIT: Duration = Duration::from_secs(60);
 
 pub struct Worker {
     pub store: Store,
@@ -213,7 +215,8 @@ impl Worker {
     }
 
     /// Hands a reserved job to the native supervisor. Repeating it never starts
-    /// a second execution.
+    /// a second execution. The caller may stop waiting: a submission cut short
+    /// would lose a job that never ran.
     pub fn start(&self, context: &Context, id: &str) -> Result<Record> {
         require_id(id)?;
         let _lock = self.store.record_lock(id)?;
@@ -226,11 +229,14 @@ impl Worker {
             self.store.put(&record)?;
             return Err(Error::api(409, "source-sync reservation expired"));
         }
+        context.check()?;
         record.state = STARTING.into();
         // Persist before handing execution to the native supervisor. Ambiguity
         // never permits replay.
         self.store.put(&record)?;
-        let output = backend::start_execution(context, &self.binary, &self.store, id, &self.search);
+        let submission = Context::background().timeout(SUBMISSION_LIMIT);
+        let output =
+            backend::start_execution(&submission, &self.binary, &self.store, id, &self.search);
         if let Err(error) = &output.result {
             record.error = format!(
                 "execution submission uncertain: {error}: {}",
@@ -294,9 +300,14 @@ impl Worker {
             record.finish(CANCELED, CANCELED_EXIT);
         } else {
             record.finish(LOST, INFRASTRUCTURE_EXIT);
-            record.error =
-                "execution unit disappeared without a completion receipt; job will not be replayed"
-                    .into();
+            let lost =
+                "execution unit disappeared without a completion receipt; job will not be replayed";
+            // An earlier error, such as a failed submission, says why.
+            record.error = if record.error.is_empty() {
+                lost.into()
+            } else {
+                format!("{lost}: {}", record.error)
+            };
         }
         self.store.put(&record)?;
         Ok(record)
