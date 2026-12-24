@@ -1,5 +1,6 @@
 //! The command tree, its flags and the metadata help adds to them.
 
+use super::jobs::LISTED_JOBS;
 use crate::{
     duration::Span,
     job::{
@@ -192,7 +193,16 @@ fn job_commands() -> Command {
     group("job", "Run and inspect jobs")
         .subcommand(submission("exec", "Run a command remotely", false))
         .subcommand(submission("run", "Run a configured project job", true))
-        .subcommand(listed("list").about("List durable job receipts, newest first"))
+        .subcommand(
+            listed("list")
+                .about("List durable job receipts, newest first")
+                .arg(
+                    text("limit", "Most receipts to list")
+                        .value_parser(value_parser!(isize))
+                        .default_value(LISTED_JOBS.to_string()),
+                )
+                .arg(flag("all", "List every stored receipt")),
+        )
         .subcommand(listed("status").about("Read durable job status").arg(id()))
         .subcommand(
             listed("result")

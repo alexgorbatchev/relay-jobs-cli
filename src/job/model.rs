@@ -317,13 +317,68 @@ impl Shaped for Record {
     ]);
 }
 
+/// What a job listing shows of a receipt.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Summary {
+    pub id: String,
+    pub state: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub worker: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    pub exit_code: i32,
+    pub created: Timestamp,
+    pub updated: Timestamp,
+    #[serde(skip_serializing_if = "is_false")]
+    pub logs_expired: bool,
+}
+
+impl Shaped for Summary {
+    const SHAPE: Shape = Shape::Object(&[
+        ("id", Shape::Leaf),
+        ("state", Shape::Leaf),
+        ("worker", Shape::Leaf),
+        ("error", Shape::Leaf),
+        ("exit_code", Shape::Leaf),
+        ("created", Shape::Leaf),
+        ("updated", Shape::Leaf),
+        ("logs_expired", Shape::Leaf),
+    ]);
+}
+
+impl From<Record> for Summary {
+    fn from(record: Record) -> Self {
+        Self {
+            id: record.request.id,
+            state: record.state,
+            worker: record.worker,
+            error: record.error,
+            exit_code: record.exit_code,
+            created: record.created,
+            updated: record.updated,
+            logs_expired: record.logs_expired,
+        }
+    }
+}
+
+impl Summary {
+    pub fn terminal(&self) -> bool {
+        terminal(&self.state)
+    }
+}
+
+fn terminal(state: &str) -> bool {
+    [SUCCEEDED, FAILED, CANCELED, LOST].contains(&state)
+}
+
 impl Record {
     pub fn id(&self) -> &str {
         &self.request.id
     }
 
     pub fn terminal(&self) -> bool {
-        [SUCCEEDED, FAILED, CANCELED, LOST].contains(&self.state.as_str())
+        terminal(&self.state)
     }
 
     /// Whether a source-sync reservation has run out.

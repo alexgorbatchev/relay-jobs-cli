@@ -4,7 +4,7 @@ description: Use when submitting remote commands, configuring workers, retrievin
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-22 22:15
-  last_modified: 2026-12-16 07:55
+  last_modified: 2026-12-23 19:00
   status: current
 ---
 
@@ -122,7 +122,12 @@ Managed Docker: `docker_image` needs a Linux worker with `[worker] docker_socket
 
 ## `relay-jobs job list`
 
-Durable receipts, newest first, without probing workers; same fields as `job status`. Empty output is `No jobs.` or `[]`.
+Durable receipts, newest first, without probing workers; same fields as `job status`. Empty output is `No jobs.` or `[]`. Older jobs stay readable by ID.
+
+| Flag | Type | Default | Purpose |
+| --- | --- | --- | --- |
+| `--limit` | int | 50 | Most receipts to list; positive. |
+| `--all` | bool | false | List every stored receipt, ignoring `--limit`; slow with a long history. |
 
 ## `relay-jobs job status <id>`
 

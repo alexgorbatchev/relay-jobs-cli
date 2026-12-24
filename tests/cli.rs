@@ -447,13 +447,16 @@ fn receipt(id: &str, state: &str, created: Timestamp, updated: Timestamp) -> Rec
 #[test]
 fn receipts_are_presented_newest_first() {
     let dir = scratch();
+    let empty = coordinator(&dir.path().join("empty"), vec![]);
+    let api = Endpoint::service(coordinator::handler(&empty, &empty.context));
+    let cli = Cli::new();
+    let list = ["job", "list", "--socket", &api.socket_text()];
+    assert_run(&cli.run(&list), 0, "No jobs.\n", "");
+    assert_run(&cli.agent(&list), 0, "[]\n", "");
     let coordinator = coordinator(&dir.path().join("state"), vec![]);
     let api = Endpoint::service(coordinator::handler(&coordinator, &coordinator.context));
     let socket = api.socket_text();
-    let cli = Cli::new();
     let list = ["job", "list", "--socket", &socket];
-    assert_run(&cli.run(&list), 0, "No jobs.\n", "");
-    assert_run(&cli.agent(&list), 0, "[]\n", "");
     let created = Timestamp::utc().plus(Span::from_hours(-1));
     let mut old = receipt(
         "a",
@@ -483,6 +486,19 @@ fn receipts_are_presented_newest_first() {
     let agent = cli.agent(&list);
     let rows: Vec<Value> = serde_json::from_slice(&agent.stdout).unwrap();
     assert_eq!(rows.len(), 3);
+    let limited = [&list[..], &["--limit", "1"]].concat();
+    let newest = cli.run(&limited);
+    assert!(out(&newest).starts_with(&format!("Job: {}\n", newer.id())));
+    assert_eq!(out(&newest).matches("Job: ").count(), 1);
+    assert_eq!(
+        err(&newest),
+        "\nStopped at --limit 1; raise it or use --all for older jobs.\n"
+    );
+    let rows: Vec<Value> = serde_json::from_slice(&cli.agent(&limited).stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(err(&cli.agent(&limited)), "");
+    let all = cli.agent(&[&limited[..], &["--all"]].concat());
+    assert_eq!(out(&all).matches("\"id\"").count(), 3);
     let status = ["job", "status", old.id(), "--socket", &socket];
     assert_run(&cli.run(&status), 0, &old_text, "");
     let old_json = format!(

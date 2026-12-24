@@ -67,7 +67,7 @@ struct JobResult<'a> {
 
 fn print(session: &mut Session, record: &Record) -> Result<()> {
     let result = JobResult {
-        receipt: output::JobReceipt::new(record, Timestamp::utc()),
+        receipt: output::JobReceipt::new(&record.clone().into(), Timestamp::utc()),
         artifacts: record
             .request
             .spec

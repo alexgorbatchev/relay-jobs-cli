@@ -4,7 +4,7 @@ use super::table;
 use crate::{
     duration::Span,
     error::{Error, Result},
-    job::model::{PROTOCOL, Record, WorkerReceipt},
+    job::model::{PROTOCOL, Record, Summary, WorkerReceipt},
     json, paths,
     timestamp::Timestamp,
 };
@@ -135,7 +135,7 @@ pub struct JobReceipt {
 impl JobReceipt {
     /// Duration runs from submission to the terminal update, or to `now` while
     /// the job is active.
-    pub fn new(record: &Record, now: Timestamp) -> Self {
+    pub fn new(record: &Summary, now: Timestamp) -> Self {
         let end = if record.terminal() {
             record.updated
         } else {
@@ -147,7 +147,7 @@ impl JobReceipt {
             Span::ZERO
         };
         Self {
-            id: record.id().to_owned(),
+            id: record.id.clone(),
             state: record.state.clone(),
             worker: record.worker.clone(),
             duration: elapsed.round_to_millis().to_string(),
@@ -182,14 +182,14 @@ pub(super) fn print_json<T: Serialize + ?Sized>(out: &mut Stream, value: &T) -> 
 }
 
 pub fn print_receipt(out: &mut Stream, record: &Record) -> Result<()> {
-    let receipt = JobReceipt::new(record, Timestamp::utc());
+    let receipt = JobReceipt::new(&record.clone().into(), Timestamp::utc());
     if cli_deps::is_agent_mode() {
         return print_json(out, &receipt);
     }
     out.print(&receipt.human())
 }
 
-pub fn print_receipts(out: &mut Stream, records: &[Record]) -> Result<()> {
+pub fn print_receipts(out: &mut Stream, records: &[Summary]) -> Result<()> {
     let now = Timestamp::utc();
     let receipts: Vec<_> = records
         .iter()
@@ -309,7 +309,7 @@ mod tests {
                 updated,
                 ..Record::default()
             };
-            assert_eq!(JobReceipt::new(&record, now).duration, want);
+            assert_eq!(JobReceipt::new(&record.clone().into(), now).duration, want);
         }
     }
 

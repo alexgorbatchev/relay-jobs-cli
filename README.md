@@ -380,7 +380,7 @@ Upgrade the submitting CLI, coordinator, and target workers before enabling mana
 
 # Recovery
 
-Run `relay-jobs job list` to list all coordinator receipts, newest submission first (ties sort by ID). Listing reads durable state without contacting workers. An empty list prints `No jobs.` in human mode or `[]` in agent mode. Receipt read errors fail the command.
+Run `relay-jobs job list` to list the 50 newest coordinator receipts, newest submission first (ties sort by ID). `--limit N` changes the number and `--all` lists the whole history, which is kept forever and takes longer to read. Older jobs stay readable by ID. Listing reads durable state without contacting workers. An empty list prints `No jobs.` in human mode or `[]` in agent mode. Receipt read errors fail the command.
 
 Keep the printed job ID. Query `relay-jobs job result <id>` for the receipt and artifact list, query `relay-jobs job status <id>` for the receipt, replay `relay-jobs job logs <id>`, or reconnect with `relay-jobs job logs <id> --follow`. Cancel with `relay-jobs job cancel <id>`. SIGINT/SIGTERM/SIGHUP while following requests cancellation. An unreachable worker leaves cancellation pending until recovery; do not submit another copy merely because a reply was lost.
 

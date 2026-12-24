@@ -11,10 +11,13 @@ use relay_jobs::{
         config::{Config, Retention},
         coordinator::{self, DispatchStatus, Seen, eligible},
         logs::MAX_LOG_BATCH,
-        model::{Health, PROTOCOL, Record, Request, Spec, WorkerReceipt, new_id, workspace_key},
+        model::{
+            Health, PROTOCOL, Record, Request, Spec, Summary, WorkerReceipt, new_id, workspace_key,
+        },
         server::{self, Handler, Response},
         worker,
     },
+    timestamp::Timestamp,
 };
 use std::{
     fs,
@@ -712,11 +715,60 @@ fn the_api_validates_and_reports() {
             .unwrap_err();
         assert_eq!(error.api_status(), Some(400));
     }
+    for value in ["0", "-1", "many"] {
+        let error = rpc
+            .get::<Vec<Summary>>(&context, &format!("/jobs?limit={value}"))
+            .unwrap_err();
+        assert_eq!(error.api_status(), Some(400));
+    }
     coordinator.close();
     let error = submit(&source.request(&["true"])).unwrap_err();
     assert_eq!(error.message(), "coordinator is stopping");
     let error = submit(&Request::default()).unwrap_err();
     assert_eq!(error.message(), "coordinator is stopping");
+}
+
+#[test]
+fn listing_opens_only_the_receipts_it_returns() {
+    const STORED: usize = 10_000;
+    let dir = scratch();
+    let coordinator = coordinator(&dir.path().join("state"), vec![]);
+    let start = Timestamp::utc().plus(Span::from_hours(-24));
+    let ids: Vec<String> = (0..STORED).map(|_| new_id()).collect();
+    for (index, id) in ids.iter().enumerate() {
+        let created = start.plus(Span::from_secs(index as i64));
+        let mut record = Record {
+            state: "succeeded".into(),
+            created,
+            updated: created,
+            ..Record::default()
+        };
+        record.request.id.clone_from(id);
+        // Written plainly: durable writes would dominate the test.
+        fs::create_dir_all(coordinator.store.path(id, "")).unwrap();
+        let text = serde_json::to_vec(&record).unwrap();
+        fs::write(coordinator.store.path(id, "record.json"), text).unwrap();
+    }
+    coordinator.start(&coordinator.context).unwrap();
+    // Any attempt to open an older receipt now fails the listing.
+    for id in &ids[..STORED - 50] {
+        fs::write(coordinator.store.path(id, "record.json"), "unread").unwrap();
+    }
+    let listed = |limit| -> Vec<String> {
+        let jobs = coordinator.list(limit).unwrap();
+        jobs.into_iter().map(|job| job.id).collect()
+    };
+    let newest: Vec<String> = ids.iter().rev().take(50).cloned().collect();
+    assert_eq!(listed(Some(50)), newest);
+    assert!(coordinator.list(None).is_err());
+
+    // A job accepted later leads the list, also when it is submitted again.
+    let source = Source::new();
+    let request = source.request(&["true"]);
+    for _ in 0..2 {
+        block_on(coordinator.submit(&coordinator.context, &request)).unwrap();
+    }
+    assert_eq!(listed(Some(2)), [request.id, newest[0].clone()]);
 }
 
 #[test]
@@ -729,7 +781,7 @@ fn unreadable_state_stops_recovery_and_submission() {
     let unreadable = coordinator(&blocked, vec![]);
     assert!(block_on(unreadable.submit(&unreadable.context, &request)).is_err());
     assert!(unreadable.start(&unreadable.context).is_err());
-    assert!(unreadable.list().is_err());
+    assert!(unreadable.list(None).is_err());
     let corrupt = coordinator(&dir.path().join("corrupt"), vec![]);
     fs::create_dir_all(corrupt.store.path(&request.id, "")).unwrap();
     fs::write(corrupt.store.path(&request.id, "record.json"), "corrupt").unwrap();

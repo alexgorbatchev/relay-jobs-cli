@@ -8,7 +8,7 @@ use super::{
     dispatch::Dispatch,
     model::{
         CANCEL_TIMEOUT, CANCELED, CANCELED_EXIT, CANCELING, CONNECT_TIMEOUT, Health, PREPARED,
-        Paths, QUEUED, Record, Request, STARTING, SYNCING, Spec, WorkerReceipt, valid_id,
+        Paths, QUEUED, Record, Request, STARTING, SYNCING, Spec, Summary, WorkerReceipt, valid_id,
     },
     server::{self, Response, Service, TaskHandler},
     store::Store,
@@ -26,7 +26,8 @@ use crate::{
 use futures_util::future::join_all;
 use hyper::Method;
 use std::{
-    collections::{HashMap, HashSet},
+    cmp::Reverse,
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
@@ -45,6 +46,16 @@ pub struct Coordinator {
     pub(super) dispatch: Dispatch,
     state: Mutex<State>,
     idle: Condvar,
+    submissions: Mutex<Option<Submissions>>,
+}
+
+/// Every accepted job's submission time and ID, newest first with ties by ID,
+/// so that a listing opens only the receipts it returns. Neither ever changes,
+/// and receipts are kept forever.
+type Submissions = BTreeSet<(Reverse<Timestamp>, String)>;
+
+fn submission(record: &Record) -> (Reverse<Timestamp>, String) {
+    (Reverse(record.created), record.id().to_owned())
 }
 
 /// Workers proven to match a job's platform and required tools.
@@ -152,6 +163,7 @@ impl Coordinator {
             dispatch: Dispatch::default(),
             state: Mutex::default(),
             idle: Condvar::new(),
+            submissions: Mutex::default(),
         }
     }
 
@@ -161,10 +173,23 @@ impl Coordinator {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The listing order, empty until the receipts have been read once. Unlike
+    /// the job table's lock, this one is held during that read.
+    fn submissions(&self) -> MutexGuard<'_, Option<Submissions>> {
+        self.submissions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Resumes every unfinished job under its existing ID.
     pub fn start(self: &Arc<Self>, context: &Context) -> Result<()> {
         self.dispatch.restore(&self.store.dir)?;
-        for record in self.store.list()? {
+        // Held while reading, so that a job accepted meanwhile is added after.
+        let mut submissions = self.submissions();
+        let records = self.store.list()?;
+        *submissions = Some(records.iter().map(submission).collect());
+        drop(submissions);
+        for record in records {
             if !record.terminal() {
                 if matches!(record.state.as_str(), SYNCING | STARTING | PREPARED) {
                     self.dispatch.recover(record.id());
@@ -248,10 +273,10 @@ impl Coordinator {
             .validate()
             .map_err(|error| Error::api(400, error.message()))?;
         let _claim = self.claim(&request.id).await;
-        let (store, request) = (self.store.clone(), request.clone());
+        let (coordinator, request) = (self.clone(), request.clone());
         // Looked up first: a monitor that ends meanwhile has saved the job's end.
         let monitored = self.state().jobs.contains_key(&request.id);
-        let record = blocking(move || accept(&store, request)).await?;
+        let record = blocking(move || coordinator.accept(request)).await?;
         if !monitored && !record.terminal() {
             self.launch(context, record.clone());
         }
@@ -615,11 +640,33 @@ impl Coordinator {
         }
     }
 
-    /// Every receipt, newest submission first.
-    pub fn list(&self) -> Result<Vec<Record>> {
-        let mut records = self.store.list()?;
-        records.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id().cmp(b.id())));
-        Ok(records)
+    fn accept(&self, request: Request) -> Result<Record> {
+        let record = accept(&self.store, request)?;
+        // Without an order yet, the read that builds it finds this receipt.
+        if let Some(submissions) = self.submissions().as_mut() {
+            submissions.insert(submission(&record));
+        }
+        Ok(record)
+    }
+
+    /// The newest submissions first, at most `limit` of them when given. Only
+    /// the returned receipts are read, however many are stored.
+    pub fn list(&self, limit: Option<usize>) -> Result<Vec<Summary>> {
+        let ids: Vec<String> = {
+            let mut submissions = self.submissions();
+            let order = match &mut *submissions {
+                Some(order) => order,
+                empty => empty.insert(self.store.list()?.iter().map(submission).collect()),
+            };
+            order
+                .iter()
+                .take(limit.unwrap_or(usize::MAX))
+                .map(|(_, id)| id.clone())
+                .collect()
+        };
+        ids.iter()
+            .map(|id| self.store.get(id).map(Summary::from))
+            .collect()
     }
 
     /// Probes every configured worker at once, in configuration order.
@@ -715,7 +762,14 @@ async fn route(
         ["dispatch"] => Response::method_not_allowed("GET, HEAD"),
         ["dispatch", "pause" | "resume"] => Response::method_not_allowed("POST"),
         ["jobs"] if request.is_read() => {
-            Response::result(blocking(move || coordinator.list()).await)
+            let limit = match request.parameter("limit") {
+                "" => None,
+                text => match text.parse() {
+                    Ok(limit) if limit > 0 => Some(limit),
+                    _ => return Response::failure(400, "limit must be a positive integer"),
+                },
+            };
+            Response::result(blocking(move || coordinator.list(limit)).await)
         }
         ["jobs"] if post => match request.decode::<Request>() {
             Ok(input) => Response::result(coordinator.submit(&context, &input).await),

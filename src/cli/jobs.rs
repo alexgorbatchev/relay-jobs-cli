@@ -9,7 +9,7 @@ use crate::{
         logs::STREAMS,
         model::{
             CANCEL_TIMEOUT, CANCELED_EXIT, CONNECT_TIMEOUT, POLL_INTERVAL, Record, Request, Spec,
-            WorkerReceipt, new_id,
+            Summary, WorkerReceipt, new_id,
         },
         rpc::{LOG_CHUNK, Rpc},
     },
@@ -20,6 +20,9 @@ use std::{ffi::OsString, path::Path};
 
 /// How many chunks one stream may print before the other gets a turn.
 const CHUNKS_PER_TURN: usize = 8;
+
+/// How many receipts a listing shows unless told otherwise.
+pub(super) const LISTED_JOBS: i64 = 50;
 
 fn lossy(text: &OsString) -> String {
     text.to_string_lossy().into_owned()
@@ -135,9 +138,28 @@ pub(super) fn get_record(context: &Context, rpc: &Rpc, id: &str) -> Result<Recor
 }
 
 pub fn list(session: &mut Session, parsed: &Parsed) -> Result<()> {
+    let limit = parsed.int("limit").unwrap_or(LISTED_JOBS);
+    let limit = usize::try_from(limit).unwrap_or_default();
+    if limit == 0 {
+        return Err(Error::new("limit must be positive"));
+    }
     let rpc = session.rpc(parsed)?;
-    let records: Vec<Record> = rpc.get(&session.context, "/jobs")?;
-    output::print_receipts(&mut session.out, &records)
+    if parsed.is_set("all") {
+        // Reading the whole history takes as long as it needs.
+        let records: Vec<Summary> = rpc.unlimited().get(&session.context, "/jobs")?;
+        return output::print_receipts(&mut session.out, &records);
+    }
+    let target = format!("/jobs?limit={limit}");
+    let mut records: Vec<Summary> = rpc.get(&session.context, &target)?;
+    // A coordinator from before the limit returns every receipt.
+    records.truncate(limit);
+    output::print_receipts(&mut session.out, &records)?;
+    if records.len() == limit && !cli_deps::is_agent_mode() {
+        session.err.print(&format!(
+            "\nStopped at --limit {limit}; raise it or use --all for older jobs.\n"
+        ))?;
+    }
+    Ok(())
 }
 
 pub fn cancel(session: &mut Session, parsed: &Parsed) -> Result<()> {
