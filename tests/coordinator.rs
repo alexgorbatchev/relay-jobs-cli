@@ -810,6 +810,22 @@ fn listing_opens_only_the_receipts_it_returns() {
 }
 
 #[test]
+fn coordinator_fixtures_own_their_supervisor_tools() {
+    let dir = scratch();
+    let first = coordinator(&dir.path().join("first"), vec![]);
+    let second = coordinator(&dir.path().join("second"), vec![]);
+    let tools =
+        |fixture: &TestCoordinator| std::env::split_paths(&fixture.local.search).next().unwrap();
+    let first_tools = tools(&first);
+    let second_tools = tools(&second);
+    assert_ne!(first_tools, second_tools);
+    assert!(first_tools.is_dir());
+    drop(first);
+    assert!(!first_tools.exists());
+    assert!(second_tools.is_dir());
+}
+
+#[test]
 fn unreadable_state_stops_recovery_and_submission() {
     let dir = scratch();
     let source = Source::new();

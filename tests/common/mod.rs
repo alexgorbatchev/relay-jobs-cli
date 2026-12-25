@@ -389,6 +389,7 @@ pub struct TestCoordinator {
     pub coordinator: Arc<Coordinator>,
     pub context: Context,
     search: OsString,
+    _tools: TempDir,
 }
 
 impl Deref for TestCoordinator {
@@ -412,7 +413,10 @@ pub fn coordinator_with(
     binary: &str,
     retention: Retention,
 ) -> TestCoordinator {
-    let search = isolated_search(state.parent().unwrap_or(state));
+    // The parent of a state directory can be the system temp directory.
+    // Keep each supervisor script and scratch home private to this fixture.
+    let tools = scratch();
+    let search = isolated_search(tools.path());
     let paths = Paths {
         state: state.to_owned(),
         ..Paths::default()
@@ -428,6 +432,7 @@ pub fn coordinator_with(
         coordinator: Arc::new(coordinator),
         context: Context::background(),
         search,
+        _tools: tools,
     }
 }
 
