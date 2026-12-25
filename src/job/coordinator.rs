@@ -592,12 +592,11 @@ impl Coordinator {
         let canceling = record.clone();
         record.finish(CANCELED, CANCELED_EXIT);
         record.error.clear();
-        if let Err(error) = self.save(&record).await {
+        let saved = self.save_owned(record).await.inspect_err(|_| {
             self.launch_canceling(canceling);
-            return Err(error);
-        }
+        })?;
         self.dispatch.settle(id);
-        Ok(record)
+        Ok(saved)
     }
 
     /// Keeps trying to cancel after the request that asked for it, or to save

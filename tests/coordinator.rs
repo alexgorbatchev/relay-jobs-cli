@@ -167,6 +167,10 @@ fn local_fallback_queues_and_cancels() {
     assert_eq!(local.store.get(&second.id).unwrap().state, "queued");
     let canceled = block_on(local.cancel(&background(), &first.id)).unwrap();
     assert_eq!(canceled.state, "canceled");
+    assert_eq!(
+        canceled.updated,
+        local.store.get(&first.id).unwrap().updated
+    );
     let record = wait(|| local.store.get(&second.id), &["succeeded"]);
     assert_eq!(record.worker, "local");
 }

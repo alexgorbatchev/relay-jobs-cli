@@ -109,8 +109,12 @@ impl Coordinator {
 
     /// Saves a receipt from a task.
     pub async fn save(&self, record: &Record) -> Result<()> {
-        let (store, copy) = (self.store.clone(), record.clone());
-        blocking(move || store.put(&copy)).await
+        self.save_owned(record.clone()).await.map(drop)
+    }
+
+    pub(super) async fn save_owned(&self, record: Record) -> Result<Record> {
+        let store = self.store.clone();
+        blocking(move || store.put_owned(record)).await
     }
 
     /// Fails a job whose synchronization a restart interrupted. Its command was
@@ -166,7 +170,7 @@ impl Coordinator {
             || latest.error != record.error;
         if changed {
             // Only a saved receipt counts as seen, so a failed save is repeated.
-            self.save(&latest).await?;
+            latest = self.save_owned(latest).await?;
         }
         *record = latest;
         if record.terminal()

@@ -116,10 +116,15 @@ impl Store {
     /// Persists a receipt with the current time as its update time. The
     /// caller's copy keeps the time it had.
     pub fn put(&self, record: &Record) -> Result<()> {
+        self.put_owned(record.clone()).map(drop)
+    }
+
+    /// Returns the exact receipt that was persisted, including the update time.
+    pub(super) fn put_owned(&self, mut record: Record) -> Result<Record> {
         record.request.validate()?;
-        let mut stored = record.clone();
-        stored.updated = Timestamp::utc();
-        self.replace(&stored)
+        record.updated = Timestamp::utc();
+        self.replace(&record)?;
+        Ok(record)
     }
 
     /// Persists a receipt without changing its update time.
