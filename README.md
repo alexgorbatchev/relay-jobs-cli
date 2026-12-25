@@ -394,6 +394,8 @@ The [agent usage skill](skills/relay-jobs/SKILL.md) covers the full command inte
 
 The CLI is written in Rust. `just setup` prepares the toolchain, `just build` writes `bin/relay-jobs`, and `just check` runs formatting, Clippy, tests, and coverage. Tests need rsync 3.0.0 or newer and, for execution tests, the systemd user manager on Linux or launchd on macOS. The last Go revision is on the `go-legacy` branch; services, state, and configuration written by it keep working.
 
+Run `just test --test cli` for one integration target or `just test-affected` for edits since the merge base with `origin/main`. Pass a different base as the first argument. The selector includes local edits and untracked files. Shared or unrecognized inputs run the full package. macOS pull requests use the same selection. Linux always checks the full package against the 90% line and function coverage thresholds.
+
 # License
 
 [MIT](LICENSE), copyright Alex Gorbatchev.

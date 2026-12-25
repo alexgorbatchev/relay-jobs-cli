@@ -28,6 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && runner.os == 'macOS' && '0' || '1' }}
           persist-credentials: false
       - name: Set up Rust
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --component rustfmt --component llvm-tools-preview
@@ -57,5 +58,10 @@ jobs:
       # Coverage excludes macOS code on Linux and the other way around; the
       # minimum applies on Linux.
       - name: Check
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && github.event_name != 'pull_request'
         run: just fmt-check lint test
+      - name: Check affected tests
+        if: runner.os == 'macOS' && github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: just fmt-check lint test-affected "$BASE"
