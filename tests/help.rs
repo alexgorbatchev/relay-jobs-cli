@@ -134,6 +134,14 @@ fn help_states_effective_paths_and_types() {
     );
     assert!(screen.contains("by default ~/elsewhere/relay-jobs/coordinator.sock"));
     let install = text(&cli.agent(&["service", "install", "--help"]).stdout);
+    assert!(
+        install.contains("usage: relay-jobs service install [OPTIONS] --role <role>"),
+        "{install}"
+    );
+    assert!(
+        install.contains("Required service role, coordinator or worker"),
+        "{install}"
+    );
     assert!(install.contains(
         "else ~/.local/state/relay-jobs, or ~/.local/state/relay-jobs-worker for --role worker"
     ));

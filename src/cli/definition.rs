@@ -252,7 +252,11 @@ fn service_commands() -> Command {
             .args(install_paths())
             .args(retention())
             .arg(worker_timeout())
-            .arg(text("role", "Service role: coordinator or worker"))
+            .arg(
+                text("role", "Required service role, coordinator or worker")
+                    .value_name("role")
+                    .required(true),
+            )
             .arg(slots(
                 "Maximum concurrent worker jobs; default from [worker] slots when set",
             ))
