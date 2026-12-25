@@ -321,6 +321,8 @@ pub struct Record {
     pub logs_collected: bool,
     #[serde(skip_serializing_if = "is_false")]
     pub logs_expired: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub artifacts_expired: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<Artifact>,
 }
@@ -346,6 +348,7 @@ impl Shaped for Record {
         ("timings", Timings::FIELDS),
         ("logs_collected", Shape::Leaf),
         ("logs_expired", Shape::Leaf),
+        ("artifacts_expired", Shape::Leaf),
         ("artifacts", Shape::List(&Artifact::FIELDS)),
     ]);
 }
@@ -410,6 +413,17 @@ fn terminal(state: &str) -> bool {
 }
 
 impl Record {
+    /// Older receipts mark expiry of all output with the log flag alone.
+    pub fn artifact_expiry(&self) -> Option<&'static str> {
+        if self.artifacts_expired {
+            Some("job artifacts expired by explicit cleanup")
+        } else if self.logs_expired {
+            Some("job artifacts expired by retention policy")
+        } else {
+            None
+        }
+    }
+
     /// Both timestamps belong to the coordinator, even across a restart.
     pub(super) fn reserved_at(&mut self, now: Timestamp) {
         if !self.created.is_zero() && now >= self.created {

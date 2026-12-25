@@ -66,6 +66,8 @@ pub struct RetentionSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logs: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub partials: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub workspaces: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interval: Option<String>,
@@ -80,6 +82,7 @@ impl RetentionSettings {
         };
         let retention = Retention {
             logs: parse("logs", &self.logs, defaults.logs)?,
+            partials: parse("partials", &self.partials, defaults.partials)?,
             workspaces: parse("workspaces", &self.workspaces, defaults.workspaces)?,
             interval: parse("interval", &self.interval, defaults.interval)?,
         };
@@ -92,6 +95,7 @@ impl RetentionSettings {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Retention {
     pub logs: Span,
+    pub partials: Span,
     pub workspaces: Span,
     pub interval: Span,
 }
@@ -100,6 +104,7 @@ impl Default for Retention {
     fn default() -> Self {
         Self {
             logs: Span::from_hours(7 * 24),
+            partials: Span::from_hours(24),
             workspaces: Span::from_hours(30 * 24),
             interval: Span::from_hours(1),
         }
@@ -108,7 +113,10 @@ impl Default for Retention {
 
 impl Retention {
     pub fn validate(&self) -> Result<()> {
-        if self.logs.is_negative() || self.workspaces.is_negative() || !self.interval.is_positive()
+        if self.logs.is_negative()
+            || self.partials.is_negative()
+            || self.workspaces.is_negative()
+            || !self.interval.is_positive()
         {
             return Err(Error::new(
                 "retention periods must be nonnegative and cleanup interval must be positive",
@@ -151,6 +159,7 @@ impl Shaped for Config {
             "retention",
             Shape::Object(&[
                 ("logs", Shape::Leaf),
+                ("partials", Shape::Leaf),
                 ("workspaces", Shape::Leaf),
                 ("interval", Shape::Leaf),
             ]),
@@ -249,7 +258,7 @@ mod tests {
         fs::write(
             &path,
             "[paths]\nstate = \"state\"\ncache = \"~/cache\"\n[worker]\nslots = 3\n\
-             [retention]\nlogs = \"24h\"\nworkspaces = \"0\"\ninterval = \"30m\"\n\
+             [retention]\nlogs = \"24h\"\npartials = \"30m\"\nworkspaces = \"0\"\ninterval = \"30m\"\n\
              [[workers]]\nname = \"linux\"\nhost = \"builder\"\n\
              socket = \"/run/user/1000/worker.sock\"\nlabels = [\"linux\", \"amd64\"]\n",
         )
@@ -257,6 +266,7 @@ mod tests {
         let config = read_config(&path).unwrap();
         let retention = config.retention.resolve(Retention::default()).unwrap();
         assert_eq!(retention.logs, Span::from_hours(24));
+        assert_eq!(retention.partials, Span::from_secs(30 * 60));
         assert_eq!(retention.workspaces, Span::ZERO);
         assert_eq!(config.worker.slots, Some(3));
         assert_eq!(config.workers[0].host, "builder");
@@ -270,6 +280,8 @@ mod tests {
             "[worker]\nslot = 2",
             "[worker]\nslots = 0",
             "[retention]\nlogs = \"7d\"",
+            "[retention]\npartials = \"-1s\"",
+            "[retention]\npartials = \"1d\"",
             "[retention]\nworkspaces = \"-1h\"",
             "[retention]\ninterval = \"0\"",
             "[retention]\nlogs = 24",

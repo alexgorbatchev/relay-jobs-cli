@@ -7,6 +7,7 @@ use crate::{
     error::{Error, Result},
     job::{
         artifacts::{checksum, valid_path},
+        cleanup::{CLEANUP_TIMEOUT, CleanupReport, CleanupRequest},
         model::{Artifact, POLL_INTERVAL, Record, hex},
         rpc::{LOG_CHUNK, Rpc},
     },
@@ -21,6 +22,63 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
+
+pub(super) fn cleanup(session: &mut Session, parsed: &Parsed) -> Result<()> {
+    let id = jobs::operand(parsed);
+    let workspace_dir = parsed
+        .text("workspace-dir")
+        .map(|value| {
+            value
+                .to_str()
+                .map(|dir| dir.strip_suffix('/').unwrap_or(dir).to_owned())
+                .ok_or_else(|| Error::new("workspace directory must be UTF-8"))
+        })
+        .transpose()?;
+    let input = CleanupRequest {
+        artifacts: parsed.is_set("artifacts"),
+        workspace_dir,
+        apply: parsed.is_set("apply"),
+    };
+    input.validate(&id)?;
+    let report: CleanupReport = session
+        .rpc(parsed)?
+        .limited(CLEANUP_TIMEOUT + crate::job::model::CONNECT_TIMEOUT)
+        .call(
+            &session.context,
+            hyper::Method::POST,
+            &format!("/jobs/{id}/cleanup"),
+            Some(&input),
+        )?;
+    if cli_deps::is_agent_mode() {
+        return output::print_json(&mut session.out, &report);
+    }
+    let action = if report.applied { "Removed" } else { "Preview" };
+    let target = match report.workspace_dir {
+        Some(dir) => format!("Shared workspace directory {dir}"),
+        None => "Saved artifacts (logs kept)".to_owned(),
+    };
+    let worker = if report.worker.is_empty() {
+        "unassigned"
+    } else {
+        &report.worker
+    };
+    let counts = report.counts;
+    let mut text = format!(
+        "{action}: {target}\nJob: {id}\nWorker: {worker}\nFiles: {}\n",
+        counts.files
+    );
+    if !report.artifacts {
+        text.push_str(&format!("Directories: {}\n", counts.directories));
+    }
+    text.push_str(&format!("Bytes: {}\n", counts.bytes));
+    if !report.applied && (counts.files > 0 || counts.directories > 0) {
+        if !report.artifacts {
+            text.push_str("Deleting this directory can remove newer builds and force a rebuild.\n");
+        }
+        text.push_str("Run again with --apply to delete.\n");
+    }
+    session.out.print(&text)
+}
 
 pub(super) fn show(session: &mut Session, parsed: &Parsed) -> Result<()> {
     let id = jobs::operand(parsed);
@@ -85,7 +143,7 @@ fn print(session: &mut Session, record: &Record) -> Result<()> {
                 };
                 if let Some(artifact) = record.artifacts.get(index) {
                     if artifact.error.is_empty() {
-                        entry.state = if record.logs_expired {
+                        entry.state = if record.artifact_expiry().is_some() {
                             "expired"
                         } else {
                             "available"
@@ -133,8 +191,8 @@ fn download(context: &Context, rpc: &Rpc, record: &Record, directory: &Path) -> 
     if record.request.spec.artifacts.is_empty() {
         return Ok(());
     }
-    if record.logs_expired {
-        return Err(Error::new("job artifacts expired by retention policy"));
+    if let Some(reason) = record.artifact_expiry() {
+        return Err(Error::new(reason));
     }
     durable::ensure_directory(directory)?;
     let root = paths::resolve_symlinks(directory)?;

@@ -110,7 +110,11 @@ impl Store {
         if !valid_id(id) {
             return Err(Error::new("invalid job ID"));
         }
-        json::read_file(&self.path(id, "record.json"))
+        let record: Record = json::read_file(&self.path(id, "record.json"))?;
+        if record.id() != id {
+            return Err(Error::new(format!("job {id} has a mismatched receipt ID")));
+        }
+        Ok(record)
     }
 
     /// Persists a receipt with the current time as its update time. The
@@ -212,6 +216,16 @@ mod tests {
         assert_eq!(store.get("..").unwrap_err().message(), "invalid job ID");
         assert!(store.get(&new_id()).unwrap_err().is(Kind::NotFound));
         assert!(store.put(&Record::default()).is_err());
+        let other = new_id();
+        fs::create_dir_all(store.path(&other, "")).unwrap();
+        fs::copy(path, store.path(&other, "record.json")).unwrap();
+        assert!(
+            store
+                .get(&other)
+                .unwrap_err()
+                .message()
+                .contains("mismatched receipt ID")
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use super::{
     backend,
+    cleanup::WorkerCleanup,
     config::Retention,
     cpu::CpuUsage,
     docker::{self, Engine},
@@ -499,6 +500,12 @@ fn route(worker: &Worker, request: &server::Request) -> Response {
         ["jobs", id, "collected"] if post && !id.is_empty() => {
             Response::result(worker.collect_logs(id))
         }
+        ["jobs", id, "cleanup"] if post && !id.is_empty() => {
+            match request.decode::<WorkerCleanup>() {
+                Ok(input) => Response::result(worker.cleanup_job(context, id, &input)),
+                Err(response) => response,
+            }
+        }
         ["jobs", id, "log"] if request.is_read() && !id.is_empty() => {
             worker.store.serve_log(id, request)
         }
@@ -514,7 +521,7 @@ fn route(worker: &Worker, request: &server::Request) -> Response {
             Response::method_not_allowed("GET, HEAD")
         }
         ["jobs", id, "artifact"] if !id.is_empty() => Response::method_not_allowed("GET"),
-        ["jobs", id, "start" | "cancel" | "collected"] if !id.is_empty() => {
+        ["jobs", id, "start" | "cancel" | "collected" | "cleanup"] if !id.is_empty() => {
             Response::method_not_allowed("POST")
         }
         _ => Response::not_found(),

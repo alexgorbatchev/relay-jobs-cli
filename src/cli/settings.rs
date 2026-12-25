@@ -77,6 +77,7 @@ impl Settings {
         let mut retention = config.retention.resolve(Retention::default())?;
         for (name, value) in [
             ("log-retention", &mut retention.logs),
+            ("partial-retention", &mut retention.partials),
             ("workspace-retention", &mut retention.workspaces),
             ("cleanup-interval", &mut retention.interval),
         ] {

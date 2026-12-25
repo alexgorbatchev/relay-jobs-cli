@@ -108,13 +108,14 @@ fn only_explicit_overrides_are_persisted() {
         "--slots",
         "0x2",
         "--log-retention=90m",
+        "--partial-retention=2h",
         "--workspace-retention=0",
         "--cleanup-interval=10ms",
     ]);
     assert_eq!(
         command("b.service"),
         format!(
-            "\"worker\" \"serve\" \"--config\" \"{home}/c.toml\" \"--state\" \"{home}/st\" \"--cache\" \"/ca%%che\" \"--socket\" \"{home}/so ck\" \"--log-retention\" \"1h30m0s\" \"--workspace-retention\" \"0s\" \"--cleanup-interval\" \"10ms\" \"--slots\" \"2\""
+            "\"worker\" \"serve\" \"--config\" \"{home}/c.toml\" \"--state\" \"{home}/st\" \"--cache\" \"/ca%%che\" \"--socket\" \"{home}/so ck\" \"--log-retention\" \"1h30m0s\" \"--partial-retention\" \"2h0m0s\" \"--workspace-retention\" \"0s\" \"--cleanup-interval\" \"10ms\" \"--slots\" \"2\""
         )
     );
     install(&[

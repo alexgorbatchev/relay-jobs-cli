@@ -1,10 +1,12 @@
 //! Automatic cleanup of collected output and idle workspaces.
 
 use super::{
+    config::Retention,
     coordinator::Coordinator,
     logs::expired,
-    model::{new_id, valid_id, workspace_key},
+    model::{Record, new_id, valid_id, workspace_key},
     server::{Service, serve},
+    store::{Lock, Store},
     worker::Worker,
 };
 use crate::{
@@ -25,6 +27,7 @@ use std::{
 #[derive(Debug, Default)]
 pub struct Cleanup {
     pub logs: usize,
+    pub partials: usize,
     pub workspaces: usize,
     failures: usize,
     first: Option<Error>,
@@ -38,9 +41,32 @@ impl Cleanup {
 
     fn add(&mut self, other: Self) {
         self.logs += other.logs;
+        self.partials += other.partials;
         self.workspaces += other.workspaces;
         if let Err(error) = other.outcome() {
             self.fail(error);
+        }
+    }
+
+    fn output(
+        &mut self,
+        store: &Store,
+        record: &Record,
+        retention: Retention,
+        now: Timestamp,
+        worker: bool,
+    ) {
+        let id = record.id();
+        if expired(record.updated, now, retention.logs) {
+            match store.expire_logs(id, now, retention.logs, worker) {
+                Ok(removed) => self.logs += usize::from(removed),
+                Err(error) => self.fail(error.context(format!("expire {id}"))),
+            }
+        } else if artifacts_due(record, retention, now) {
+            match store.expire_incomplete(id, now, retention, worker) {
+                Ok(removed) => self.partials += removed,
+                Err(error) => self.fail(error.context(format!("clean artifacts for {id}"))),
+            }
         }
     }
 
@@ -61,6 +87,40 @@ impl Cleanup {
         self.failures = 1;
         self.first = Some(error);
         self
+    }
+}
+
+fn artifacts_due(record: &Record, retention: Retention, now: Timestamp) -> bool {
+    !record.request.spec.artifacts.is_empty()
+        && (record.artifacts_expired || expired(record.updated, now, retention.partials))
+}
+
+impl Store {
+    fn expire_incomplete(
+        &self,
+        id: &str,
+        now: Timestamp,
+        retention: Retention,
+        worker: bool,
+    ) -> Result<usize> {
+        let _lock = match Lock::try_acquire(&self.path(id, "job.lock")) {
+            Ok(lock) => lock,
+            Err(error) if error.is(Kind::LockBusy) => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        let record = self.get(id)?;
+        if !record.terminal() || (worker && !record.logs_collected) {
+            return Ok(0);
+        }
+        let mut removed = 0;
+        if expired(record.updated, now, retention.partials) {
+            removed = self.remove_partials(&record)?;
+        }
+        // An explicit removal might have stopped after persisting expiry.
+        if record.artifacts_expired {
+            self.saved_files(record, true)?;
+        }
+        Ok(removed)
     }
 }
 
@@ -101,11 +161,12 @@ async fn maintain(context: Context, interval: Span, cleanup: Cleaner) {
         {
             log::error("retention cleanup", &[("error", error.message())]);
         }
-        if result.logs > 0 || result.workspaces > 0 {
+        if result.logs > 0 || result.partials > 0 || result.workspaces > 0 {
             log::info(
                 "retention cleanup",
                 &[
                     ("logs", &result.logs.to_string()),
+                    ("partials", &result.partials.to_string()),
                     ("workspaces", &result.workspaces.to_string()),
                 ],
             );
@@ -135,10 +196,7 @@ impl Coordinator {
             if let Err(error) = block_on(self.acknowledge_logs(context, &record)) {
                 result.fail(error.context(format!("acknowledge {id}")));
             }
-            match self.store.expire_logs(id, now, self.retention.logs, false) {
-                Ok(removed) => result.logs += usize::from(removed),
-                Err(error) => result.fail(error.context(format!("expire {id}"))),
-            }
+            result.output(&self.store, &record, self.retention, now, false);
         }
         let local = self.local.cleanup(context, now);
         result.add(local);
@@ -173,7 +231,10 @@ impl Worker {
             {
                 result.fail(error.context(format!("reconcile late Docker create {id}")));
             }
-            if !record.logs_collected || !expired(record.updated, now, self.retention.logs) {
+            if !record.logs_collected
+                || (!expired(record.updated, now, self.retention.logs)
+                    && !artifacts_due(&record, self.retention, now))
+            {
                 continue;
             }
             let _guard = match self.store.workspace_lock(&record.request.source) {
@@ -184,17 +245,12 @@ impl Worker {
                     continue;
                 }
             };
-            match self.store.expire_logs(id, now, self.retention.logs, true) {
-                Ok(removed) => result.logs += usize::from(removed),
-                Err(error) => result.fail(error.context(format!("expire {id}"))),
-            }
+            result.output(&self.store, &record, self.retention, now, true);
         }
-        if !self.local && self.retention.workspaces.is_positive() {
-            let (removed, outcome) = self.clean_workspaces(context, now);
-            result.workspaces = removed;
-            if let Err(error) = outcome {
-                result.fail(error);
-            }
+        let (removed, outcome) = self.clean_workspaces(context, now);
+        result.workspaces = removed;
+        if let Err(error) = outcome {
+            result.fail(error);
         }
         result
     }
@@ -202,13 +258,26 @@ impl Worker {
     /// Removes idle workspaces this worker tracks. Anything else in the cache
     /// is left alone.
     pub fn clean_workspaces(&self, context: &Context, now: Timestamp) -> (usize, Result<()>) {
+        if self.local {
+            return (0, Ok(()));
+        }
         let root = paths::join(&self.cache, "workspaces");
-        match fs::metadata(&root) {
-            Ok(_) => {}
+        match fs::symlink_metadata(&root) {
+            Ok(info) if info.is_dir() => {}
+            Ok(_) => {
+                return (
+                    0,
+                    Err(Error::new("refuse cleanup of non-directory workspace root")),
+                );
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => return (0, Ok(())),
             Err(error) => return (0, Err(Error::path("open", &root, &error))),
         }
-        if let Err(error) = self.detach_workspaces(context, &root, now) {
+        // Disabling idle expiry stops new removals. It must not strand
+        // directories already detached by explicit cleanup or a previous pass.
+        if self.retention.workspaces.is_positive()
+            && let Err(error) = self.detach_workspaces(context, &root, now)
+        {
             return (0, Err(error));
         }
         let detached = match detached_workspaces(&root) {
@@ -221,10 +290,11 @@ impl Worker {
                 return (removed, Err(error));
             }
             // Removal never follows symlinks out of the detached tree.
-            if let Err(error) = fs::remove_dir_all(&path) {
-                return (removed, Err(Error::path("unlinkat", &path, &error)));
+            match fs::remove_dir_all(&path) {
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return (removed, Err(Error::path("unlinkat", &path, &error))),
             }
-            removed += 1;
         }
         (removed, Ok(()))
     }

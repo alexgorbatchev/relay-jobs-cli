@@ -1,10 +1,10 @@
 ---
 name: relay-jobs
-description: Use when submitting remote commands, configuring workers, retrieving job results and build artifacts, or installing, upgrading, and restarting relay-jobs user services.
+description: Use when submitting remote commands, configuring workers, retrieving job results, cleaning up artifacts and worker caches, or installing, upgrading, and restarting relay-jobs user services.
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-22 22:15
-  last_modified: 2026-12-25 07:29
+  last_modified: 2026-12-25 10:39
   status: current
 ---
 
@@ -35,7 +35,7 @@ socket = "/home/runner/.local/state/relay-jobs-worker/worker.sock"
 labels = ["linux"]
 ```
 
-Optional tables: `[paths]` (`state`, `cache`, `socket`), `[worker]` (positive `slots`, `docker_socket`), `[coordinator]` (`worker_timeout`, default `"1s"`), `[retention]` (`logs`, `workspaces`, `interval`). Unknown keys and invalid values fail; services reread TOML on restart. Worker names are unique and `local` is reserved for fallback. Among matching workers with free slots, scheduling prefers lower 15-second CPU use in 10-point bands (only when every candidate reports it), then warm workspaces, fewer occupied slots, then name. Authentication, host-key, protocol and missing-tool errors need configuration repair. For mixed operating systems, set `--platform` on platform-dependent jobs and exclude host-built dependencies.
+Optional tables: `[paths]` (`state`, `cache`, `socket`), `[worker]` (positive `slots`, `docker_socket`), `[coordinator]` (`worker_timeout`, default `"1s"`), `[retention]` (`logs`, `partials`, `workspaces`, `interval`). Unknown keys and invalid values fail; services reread TOML on restart. Worker names are unique and `local` is reserved for fallback. Among matching workers with free slots, scheduling prefers lower 15-second CPU use in 10-point bands (only when every candidate reports it), then warm workspaces, fewer occupied slots, then name. Authentication, host-key, protocol and missing-tool errors need configuration repair. For mixed operating systems, set `--platform` on platform-dependent jobs and exclude host-built dependencies.
 
 | Flag | Type | Default | Purpose |
 | --- | --- | --- | --- |
@@ -43,6 +43,7 @@ Optional tables: `[paths]` (`state`, `cache`, `socket`), `[worker]` (positive `s
 | `--cache` | string | `~/.cache/relay-jobs` | `[paths] cache`; unused by the coordinator (fallback runs in the original checkout). |
 | `--worker-timeout` | duration | 1s | Positive availability-probe budget including connection-lock wait, SSH setup and health response; does not limit execution. |
 | `--log-retention` | duration | 168h0m0s | Expire completed-job logs and artifacts; 0 disables. |
+| `--partial-retention` | duration | 24h0m0s | Remove incomplete artifacts after the job ends. Set `[retention] partials` or use this flag. Zero disables early removal. Full output expiry still applies. |
 | `--workspace-retention` | duration | 720h0m0s | Delete idle tracked worker workspaces; 0 disables. |
 | `--cleanup-interval` | duration | 1h0m0s | Positive interval between cleanup passes; also runs at startup. |
 
@@ -70,6 +71,7 @@ Serve a private worker API. Linux needs `systemd-run`, `systemctl` and a running
 | `--cache` | string | `~/.cache/relay-jobs-worker` | Workspaces; `[paths] cache`. |
 | `--slots` | int | 1 | Positive concurrent reservation limit; `[worker] slots`. |
 | `--log-retention` | duration | 168h0m0s | As for `coordinator serve`. |
+| `--partial-retention` | duration | 24h0m0s | As for `coordinator serve`. |
 | `--workspace-retention` | duration | 720h0m0s | As for `coordinator serve`. |
 | `--cleanup-interval` | duration | 1h0m0s | As for `coordinator serve`. |
 
@@ -131,7 +133,7 @@ Durable receipts, newest first, without probing workers; same fields as `job sta
 
 ## `relay-jobs job status <id>`
 
-Receipt with `id`, `state`, `worker`, `duration` (submission to terminal update or current query, ms precision), `exit_code` (`-1` in JSON, `pending` in human output until the job ends), optional `error`, and `logs_expired: true` after cleanup. Agent JSON adds integer milliseconds when measured. `queue_ms` ends at reservation, `sync_ms` covers the source sync attempt, and `execution_ms` covers supervised execution including setup inside the command. Local fallback skips sync. Missing means unmeasured, zero means rounded to zero. Use `duration` for the total including collection. Older binaries reject stored receipts with timings. A worker outage after submission leaves the job pending reconciliation; do not start another copy. `lost` means the execution unit vanished without a receipt; repair the worker and recheck before submitting a new ID. Unknown IDs report `job <id> not found`.
+Receipt with `id`, `state`, `worker`, `duration` (submission to terminal update or current query, ms precision), `exit_code` (`-1` in JSON, `pending` in human output until the job ends), optional `error`, and `logs_expired: true` after log expiry. Agent JSON adds integer milliseconds when measured. `queue_ms` ends at reservation, `sync_ms` covers the source sync attempt, and `execution_ms` covers supervised execution including setup inside the command. Local fallback skips sync. Missing means unmeasured, zero means rounded to zero. Use `duration` for the total including collection. Older binaries reject stored receipts with timings. A worker outage after submission leaves the job pending reconciliation; do not start another copy. `lost` means the execution unit vanished without a receipt; repair the worker and recheck before submitting a new ID. Unknown IDs report `job <id> not found`.
 
 ## `relay-jobs job result <id>`
 
@@ -143,6 +145,18 @@ Receipt plus artifacts: `path`, `state` (`pending`, `available`, `unavailable`, 
 | `--output` | string | empty | Download collected files into this directory. |
 
 Downloads keep relative paths and permission bits, verify SHA-256, reuse identical files and refuse to overwrite different ones; failures exit 1, retry with the same ID.
+
+## `relay-jobs job cleanup <id>`
+
+Choose one target for a finished job. Preview first, then repeat with `--apply` to delete the current contents. Upgrade all components together before use. Older binaries reject receipts with separate artifact expiry.
+
+| Flag | Type | Default | Purpose |
+| --- | --- | --- | --- |
+| `--artifacts` | bool | false | Remove saved copies on the worker and coordinator. Finish downloads first. Results show `expired`. Logs, receipts, workspace files and existing downloads remain. |
+| `--workspace-dir` | string | empty | Select one literal directory such as `target` or `build/cache` relative to the shared worker workspace. Deleting it can remove newer builds and force a rebuild. |
+| `--apply` | bool | false | Recheck and delete the selected data. |
+
+Human output labels the target and counts. JSON returns `id`, `worker`, `applied`, `artifacts`, optional `workspace_dir`, `files`, `directories` and logical `bytes` across copies. Missing files count as zero. Directory cleanup rejects local fallback, active workspaces, symlink paths, globs, `.git`, `.` and `..`. An unreachable worker or unacknowledged artifact collection leaves the coordinator copy intact. Retry with the same ID after the worker is ready.
 
 ## `relay-jobs job logs <id>`
 
@@ -170,6 +184,7 @@ Linux only (macOS fails before writing; adapt `examples/launchd-worker.plist`). 
 | `--name` | string | empty | Unit name ending in `.service`. |
 | `--binary` | string | empty | Binary to install instead of the running one. |
 | `--log-retention` | duration | 168h0m0s | Persisted log and artifact lifetime. |
+| `--partial-retention` | duration | 24h0m0s | Persist the explicit incomplete artifact lifetime. |
 | `--workspace-retention` | duration | 720h0m0s | Persisted idle workspace lifetime. |
 | `--cleanup-interval` | duration | 1h0m0s | Persisted cleanup interval. |
 

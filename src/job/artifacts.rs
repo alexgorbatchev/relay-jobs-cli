@@ -171,8 +171,8 @@ impl Store {
                 .map_err(|_| Error::api(400, "invalid artifact offset"))?;
             let _lock = self.record_lock(id)?;
             let record = self.get(id)?;
-            if record.logs_expired {
-                return Err(Error::api(410, "job artifacts expired by retention policy"));
+            if let Some(reason) = record.artifact_expiry() {
+                return Err(Error::api(410, reason));
             }
             let artifact = record
                 .artifacts
@@ -200,6 +200,80 @@ impl Store {
             Err(error) => Err(Error::path("remove", &directory, &error)),
         }
     }
+
+    /// A terminal receipt is the point at which collection can no longer
+    /// resume. Only names created by capture and collection belong to us.
+    pub(super) fn remove_partials(&self, record: &Record) -> Result<usize> {
+        let directory = self.path(record.id(), "artifacts");
+        if !stored_directory(&directory)? {
+            return Ok(0);
+        }
+        let failed = |error: io::Error| Error::path("read", &directory, &error);
+        let mut removed = 0;
+        for entry in fs::read_dir(&directory).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            if let Some(name) = entry.file_name().to_str()
+                && abandoned(name, record)
+                && entry.file_type().map_err(failed)?.is_file()
+            {
+                fs::remove_file(entry.path())
+                    .map_err(|error| Error::path("remove", &entry.path(), &error))?;
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            remove_empty(&directory)?;
+        }
+        Ok(removed)
+    }
+}
+
+pub(super) fn remove_empty(directory: &Path) -> Result<()> {
+    match fs::remove_dir(directory) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(Error::path("remove", directory, &error)),
+    }
+}
+
+/// Never follow a redirected job or artifact directory during cleanup.
+pub(super) fn stored_directory(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(info) if info.is_dir() => Ok(true),
+        Ok(_) => Err(Error::new(
+            "cleanup requires a real job or artifact directory",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(Error::path("lstat", path, &error)),
+    }
+}
+
+fn abandoned(name: &str, record: &Record) -> bool {
+    if let Some(number) = name.strip_prefix(".write-") {
+        return number.parse::<u32>().is_ok_and(|n| n.to_string() == number);
+    }
+    let partial = name.strip_suffix(".part");
+    let number = partial.unwrap_or(name);
+    let Ok(index) = number.parse::<usize>() else {
+        return false;
+    };
+    if index.to_string() != number || index >= record.request.spec.artifacts.len() {
+        return false;
+    }
+    // Cancellation can also leave a completed file that never became part
+    // of the published result.
+    partial.is_some()
+        || record
+            .artifacts
+            .get(index)
+            .is_some_and(|artifact| !artifact.error.is_empty())
 }
 
 fn read_chunk(path: &Path, offset: u64, size: u64) -> Result<Vec<u8>> {

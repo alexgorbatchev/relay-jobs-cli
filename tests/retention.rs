@@ -3,6 +3,7 @@
 mod common;
 
 use common::*;
+use hyper::Method;
 use relay_jobs::{
     context::{Context, block_on},
     duration::Span,
@@ -11,7 +12,7 @@ use relay_jobs::{
         config::Retention,
         coordinator,
         logs::MAX_LOG_BATCH,
-        model::{Record, new_id},
+        model::{Artifact, Record, new_id},
         server::Response,
         store::Store,
         sync::sync_guard,
@@ -19,6 +20,7 @@ use relay_jobs::{
     },
     timestamp::Timestamp,
 };
+use serde_json::{Value, json};
 use std::{
     fs,
     os::unix::fs::symlink,
@@ -81,6 +83,351 @@ fn assert_exists(path: &Path, want: bool) {
 
 fn clean(worker: &Worker) {
     worker.cleanup(&background(), now()).outcome().unwrap();
+}
+
+#[test]
+fn workspace_cleanup_requires_an_idle_workspace_and_a_literal_directory() {
+    let worker = test_worker(2);
+    let source = Source::new();
+    let record = retained(&worker, &source, "succeeded", HOUR);
+    let endpoint = Endpoint::worker(&worker);
+    let rpc = patient_rpc(&endpoint.socket);
+    let path = format!("/jobs/{}/cleanup", record.id());
+    let apply = |dir: &str| {
+        let input = json!({
+            "source": record.request.source,
+            "cleanup": {"workspace_dir": dir, "apply": true}
+        });
+        rpc.call::<_, Value>(&background(), Method::POST, &path, Some(&input))
+    };
+    let workspace = Path::new(&record.workspace);
+    let cache = workspace.join("target");
+    fs::create_dir_all(cache.join("debug")).unwrap();
+    fs::write(cache.join("debug/tool"), "abc").unwrap();
+    fs::write(workspace.join("file"), "untouched").unwrap();
+    let external = source.path().join("target");
+    fs::create_dir(&external).unwrap();
+    fs::write(external.join("keep"), "untouched").unwrap();
+    symlink(source.path(), workspace.join("linked")).unwrap();
+    symlink(&external, cache.join("external")).unwrap();
+    for dir in [
+        "",
+        ".",
+        "..",
+        "../target",
+        "/target",
+        "./target",
+        "target/..",
+        "t*",
+        ".git",
+        "src/.GIT/objects",
+        "a//b",
+        "a\nb",
+    ] {
+        assert_eq!(apply(dir).unwrap_err().api_status(), Some(400), "{dir:?}");
+    }
+    for dir in ["linked", "linked/target", "file", "target/external"] {
+        assert!(apply(dir).is_err(), "{dir}");
+    }
+    let lock = worker.store.workspace_lock(&record.request.source).unwrap();
+    assert_eq!(apply("target").unwrap_err().api_status(), Some(409));
+    drop(lock);
+    let other = worker.prepare(&source.request(&["true"])).unwrap();
+    assert_eq!(apply("target").unwrap_err().api_status(), Some(409));
+    assert_exists(&cache.join("debug/tool"), true);
+    worker.cancel(&background(), other.id()).unwrap();
+    let unrelated = Source::new();
+    let running = worker.prepare(&unrelated.request(&["true"])).unwrap();
+    let removed = apply("target").unwrap();
+    assert_eq!(removed, json!({"files": 2, "directories": 2, "bytes": 3}));
+    worker.cancel(&background(), running.id()).unwrap();
+    assert_exists(&cache, false);
+    assert_exists(&external.join("keep"), true);
+    assert_exists(&workspace.join("file"), true);
+    assert_eq!(worker.store.get(record.id()).unwrap(), record);
+}
+
+#[test]
+fn cleanup_rejects_ambiguous_requests_and_protects_uncollected_worker_output() {
+    let worker = test_worker_with(1, |worker, _| {
+        worker.retention.logs = Span::ZERO;
+        worker.retention.partials = Span::ZERO;
+    });
+    let source = Source::new();
+    let mut record = retained(&worker, &source, "succeeded", HOUR);
+    record.request.spec.artifacts = vec!["out".into()];
+    record.artifacts = vec![Artifact {
+        path: "out".into(),
+        size: 4,
+        ..Artifact::default()
+    }];
+    record.logs_collected = false;
+    save(&worker.store, &record);
+    let worker_api = Endpoint::worker(&worker);
+    let dir = scratch();
+    let coord = coordinator(
+        dir.path(),
+        vec![worker_config("build", &worker_api.socket_text(), &[])],
+    );
+    record.worker = "build".into();
+    let id = record.id().to_owned();
+    save(&coord.store, &record);
+    for store in [&worker.store, &coord.store] {
+        fs::create_dir_all(store.path(&id, "artifacts")).unwrap();
+        fs::write(store.path(&id, "artifacts/0"), "data").unwrap();
+    }
+    let api = Endpoint::service(coordinator::handler(&coord, &coord.context));
+    let rpc = patient_rpc(&api.socket);
+    let path = format!("/jobs/{id}/cleanup");
+    let post = |body: Value| rpc.call::<_, Value>(&background(), Method::POST, &path, Some(&body));
+    let apply = || post(json!({"artifacts":true, "apply":true}));
+    assert_eq!(
+        rpc.get::<Value>(&background(), &path)
+            .unwrap_err()
+            .api_status(),
+        Some(405)
+    );
+    for body in [
+        json!({"apply": true}),
+        json!({"artifacts": true, "workspace_dir": "target", "apply": true}),
+        json!({"artifacts": true, "apply": true, "extra": true}),
+        json!({"workspace_dir": "../outside", "apply": true}),
+    ] {
+        assert_eq!(post(body).unwrap_err().api_status(), Some(400));
+    }
+    let direct = patient_rpc(&worker_api.socket);
+    assert_eq!(
+        direct
+            .get::<Value>(&background(), &path)
+            .unwrap_err()
+            .api_status(),
+        Some(405)
+    );
+    let wrong = json!({"source": "/other", "cleanup": {"artifacts":true, "apply":true}});
+    assert_eq!(
+        direct
+            .call::<_, Value>(&background(), Method::POST, &path, Some(&wrong))
+            .unwrap_err()
+            .api_status(),
+        Some(409)
+    );
+    assert_eq!(apply().unwrap_err().api_status(), Some(409));
+    worker.collect_logs(&id).unwrap();
+    record.state = "running".into();
+    save(&coord.store, &record);
+    assert_eq!(apply().unwrap_err().api_status(), Some(409));
+    record.state = "succeeded".into();
+    save(&coord.store, &record);
+    let guard = worker.store.record_lock(&id).unwrap();
+    assert_eq!(apply().unwrap_err().api_status(), Some(409));
+    drop(guard);
+    for store in [&worker.store, &coord.store] {
+        assert!(store.get(&id).unwrap().artifact_expiry().is_none());
+        assert_exists(&store.path(&id, "artifacts/0"), true);
+    }
+    assert_eq!(post(json!({"artifacts":true})).unwrap()["files"], 2);
+    // The monitor can still hold this lock to record the worker's
+    // acknowledgment when a client first sees the finished job.
+    let writing = coord.store.record_lock(&id).unwrap();
+    std::thread::scope(|scope| {
+        let removal = scope.spawn(apply);
+        wait_for("worker copy removed", || {
+            !worker.store.path(&id, "artifacts/0").exists()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!removal.is_finished());
+        assert_exists(&coord.store.path(&id, "artifacts/0"), true);
+        drop(writing);
+        assert_eq!(removal.join().unwrap().unwrap()["files"], 2);
+    });
+    let artifact = format!("/jobs/{id}/artifact?index=0&offset=0");
+    for client in [&rpc, &direct] {
+        assert_eq!(
+            client
+                .get::<Value>(&background(), &artifact)
+                .unwrap_err()
+                .api_status(),
+            Some(410)
+        );
+    }
+    // A crash between marking and unlinking is repaired with expiry disabled.
+    fs::create_dir_all(worker.store.path(&id, "artifacts")).unwrap();
+    fs::write(worker.store.path(&id, "artifacts/0"), "data").unwrap();
+    clean(&worker);
+    assert_exists(&worker.store.path(&id, "artifacts/0"), false);
+    assert_exists(&worker.store.path(&id, "started"), true);
+}
+
+#[test]
+fn cleanup_keeps_downloads_when_the_worker_is_unreachable_and_rejects_linked_jobs() {
+    let home = scratch();
+    let offline = home.path().join("offline.sock");
+    let coord = coordinator(
+        home.path(),
+        vec![worker_config("offline", offline.to_str().unwrap(), &[])],
+    );
+    let endpoint = Endpoint::service(coordinator::handler(&coord, &coord.context));
+    let rpc = patient_rpc(&endpoint.socket);
+    let source = Source::new();
+    let mut record = Record {
+        request: source.request(&["true"]),
+        worker: "offline".into(),
+        state: "succeeded".into(),
+        artifacts: vec![Artifact {
+            path: "out".into(),
+            size: 4,
+            ..Artifact::default()
+        }],
+        ..Record::default()
+    };
+    record.request.spec.artifacts.push("out".into());
+    let id = record.id().to_owned();
+    let path = format!("/jobs/{id}/cleanup");
+    let apply = || {
+        let body = json!({"artifacts": true, "apply": true});
+        rpc.call::<_, Value>(&background(), Method::POST, &path, Some(&body))
+    };
+    let job = coord.store.path(&id, "");
+    assert_eq!(apply().unwrap_err().api_status(), Some(404));
+    assert_exists(&job, false);
+    save(&coord.store, &record);
+    fs::create_dir(job.join("artifacts")).unwrap();
+    let copy = job.join("artifacts/0");
+    fs::write(&copy, "data").unwrap();
+    assert!(apply().is_err());
+    assert_eq!(fs::read(&copy).unwrap(), b"data");
+    assert_eq!(coord.store.get(&id).unwrap(), record);
+
+    record.worker.clear();
+    save(&coord.store, &record);
+    let outside = home.path().join("elsewhere");
+    fs::rename(&job, &outside).unwrap();
+    symlink(&outside, &job).unwrap();
+    assert!(apply().is_err());
+    assert_exists(&outside.join("artifacts/0"), true);
+    fs::remove_file(&job).unwrap();
+    fs::rename(&outside, &job).unwrap();
+    fs::remove_dir_all(job.join("artifacts")).unwrap();
+    assert_eq!(apply().unwrap()["files"], 0);
+    assert!(coord.store.get(&id).unwrap().artifacts_expired);
+}
+
+#[test]
+fn partial_cleanup_only_reclaims_abandoned_artifact_files() {
+    let worker = test_worker_with(1, |worker, _| worker.retention.logs = Span::ZERO);
+    let source = Source::new();
+    let mut record = retained(&worker, &source, "succeeded", HOUR);
+    record.request.spec.artifacts = vec!["tool".into(), "report".into()];
+    record.artifacts = vec![
+        Artifact {
+            path: "tool".into(),
+            ..Artifact::default()
+        },
+        Artifact {
+            path: "report".into(),
+            error: "interrupted".into(),
+            ..Artifact::default()
+        },
+    ];
+    save(&worker.store, &record);
+    let dir = worker.store.path(record.id(), "artifacts");
+    fs::create_dir(&dir).unwrap();
+    let abandoned = ["1.part", ".write-123", "1"];
+    let preserved = ["0", "2.part", "unrelated.part", ".write-note", "01.part"];
+    for name in abandoned.into_iter().chain(preserved) {
+        fs::write(dir.join(name), b"data").unwrap();
+    }
+    fs::create_dir(dir.join(".write-3")).unwrap();
+    symlink(dir.join("0"), dir.join(".write-4")).unwrap();
+    let future = later(DAY);
+    let pass = || worker.cleanup(&background(), future).outcome().unwrap();
+    clean(&worker);
+    let lock = worker.store.workspace_lock(&record.request.source).unwrap();
+    pass();
+    drop(lock);
+    let lock = worker.store.record_lock(record.id()).unwrap();
+    pass();
+    drop(lock);
+    record.logs_collected = false;
+    save(&worker.store, &record);
+    pass();
+    for name in abandoned {
+        assert_exists(&dir.join(name), true);
+    }
+    record.logs_collected = true;
+    save(&worker.store, &record);
+    pass();
+    pass();
+    for name in abandoned {
+        assert_exists(&dir.join(name), false);
+    }
+    for name in preserved.into_iter().chain([".write-3", ".write-4"]) {
+        assert_exists(&dir.join(name), true);
+    }
+    assert_eq!(worker.store.get(record.id()).unwrap(), record);
+    assert_exists(&worker.store.path(record.id(), "stdout"), true);
+}
+
+#[test]
+fn coordinator_preserves_resumable_transfers_and_honors_partial_retention() {
+    let dir = scratch();
+    let source = Source::new();
+    let retention = Retention {
+        logs: Span::ZERO,
+        partials: Span::from_hours(1),
+        ..Retention::default()
+    };
+    let open = |settings| coordinator_with(dir.path(), &Default::default(), BINARY, settings);
+    let coord = open(retention);
+    let mut record = Record {
+        request: source.request(&["true"]),
+        state: "running".into(),
+        updated: later(-2 * HOUR),
+        ..Record::default()
+    };
+    record.request.spec.artifacts.push("tool".into());
+    save(&coord.store, &record);
+    let directory = coord.store.path(record.id(), "artifacts");
+    fs::create_dir(&directory).unwrap();
+    let partial = directory.join("0.part");
+    fs::write(&partial, "resumable").unwrap();
+    coord.cleanup(&background(), now()).outcome().unwrap();
+    assert_exists(&partial, true);
+    record.finish("canceled", 130);
+    save(&coord.store, &record);
+    drop(coord);
+    let off = open(Retention {
+        partials: Span::ZERO,
+        ..retention
+    });
+    off.cleanup(&background(), now()).outcome().unwrap();
+    assert_exists(&partial, true);
+    drop(off);
+    let coord = open(retention);
+    let result = coord.cleanup(&background(), now());
+    result.outcome().unwrap();
+    assert_eq!(result.partials, 1);
+    assert_exists(&partial, false);
+    assert_eq!(coord.store.get(record.id()).unwrap(), record);
+}
+
+#[test]
+fn cleanup_finishes_detached_directories_even_when_idle_expiry_is_off() {
+    let worker = test_worker_with(1, |worker, _| worker.retention.workspaces = Span::ZERO);
+    let source = Source::new();
+    let record = retained(&worker, &source, "succeeded", 40 * DAY);
+    let root = worker.cache.join("workspaces");
+    let detached = root.join(format!("{}.gc-{}", new_id(), new_id()));
+    fs::create_dir(&detached).unwrap();
+    clean(&worker);
+    assert_exists(Path::new(&record.workspace), true);
+    assert_exists(&detached, false);
+    let actual = worker.cache.join("moved");
+    fs::rename(&root, &actual).unwrap();
+    symlink(&actual, &root).unwrap();
+    fs::create_dir(&detached).unwrap();
+    assert!(worker.cleanup(&background(), now()).outcome().is_err());
+    assert_exists(&detached, true);
 }
 
 #[test]
@@ -414,6 +761,7 @@ fn running_executions_are_never_cleaned() {
 fn services_clean_at_startup_and_regularly() {
     let retention = Retention {
         logs: Span::from_hours(1),
+        partials: Span::from_hours(1),
         workspaces: Span::from_hours(1),
         interval: Span::from_millis(10),
     };

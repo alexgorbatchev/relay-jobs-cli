@@ -207,6 +207,7 @@ fn dispatch(session: &mut Session, parsed: &Parsed, names: &[&str]) -> Result<()
         ["job", "list"] => jobs::list(session, parsed),
         ["job", "status"] => jobs::status(session, parsed),
         ["job", "result"] => result::show(session, parsed),
+        ["job", "cleanup"] => result::cleanup(session, parsed),
         ["job", "logs"] => jobs::logs(session, parsed),
         ["job", "cancel"] => jobs::cancel(session, parsed),
         ["worker", "list"] => jobs::workers(session, parsed),
@@ -250,7 +251,7 @@ fn check_operands(command: &Command, parsed: &Parsed) -> Result<()> {
             }
             return Ok(());
         }
-        ["job", "status" | "result" | "logs" | "cancel"] => 1,
+        ["job", "status" | "result" | "logs" | "cancel" | "cleanup"] => 1,
         _ => 0,
     };
     if minimum == 1 {

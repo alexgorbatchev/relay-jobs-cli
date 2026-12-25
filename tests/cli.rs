@@ -887,7 +887,7 @@ fn settings_come_from_flags_then_toml_then_defaults() {
     fs::write(
         &config,
         "[paths]\nstate = \"state\"\ncache = \"~/cache\"\nsocket = \"api\"\n[worker]\nslots = 2\n\
-         [retention]\nlogs = \"1h\"\nworkspaces = \"0\"\ninterval = \"10ms\"\n",
+         [retention]\nlogs = \"1h\"\npartials = \"0\"\nworkspaces = \"0\"\ninterval = \"10ms\"\n",
     )
     .unwrap();
     let config = config.to_str().unwrap();
@@ -896,8 +896,12 @@ fn settings_come_from_flags_then_toml_then_defaults() {
     for (overridden, slots) in [(true, 3), (false, 2)] {
         let mut record = receipt(if overridden { "a" } else { "b" }, "succeeded", old, old);
         record.logs_collected = true;
+        record.request.spec.artifacts.push("report".into());
         store.replace(&record).unwrap();
         fs::write(store.path(record.id(), "stdout"), "output").unwrap();
+        let partial = store.path(record.id(), "artifacts/0.part");
+        fs::create_dir(partial.parent().unwrap()).unwrap();
+        fs::write(&partial, "incomplete").unwrap();
         let mut args = vec!["worker", "serve", "--config", config];
         let override_text = other.to_str().unwrap();
         if overridden {
@@ -905,6 +909,7 @@ fn settings_come_from_flags_then_toml_then_defaults() {
                 "--slots",
                 "3",
                 "--log-retention=0",
+                "--partial-retention=1h",
                 "--socket",
                 override_text,
             ]);
@@ -914,10 +919,11 @@ fn settings_come_from_flags_then_toml_then_defaults() {
         let health: Health = patient_rpc(socket).get(&background(), "/health").unwrap();
         assert_eq!(health.slots, slots);
         if overridden {
-            std::thread::sleep(Duration::from_millis(200));
+            wait_for("early partial cleanup", || !partial.exists());
             assert!(!store.get(record.id()).unwrap().logs_expired);
         } else {
             wait_for("expiry", || store.get(record.id()).unwrap().logs_expired);
+            wait_for("full output cleanup", || !partial.exists());
             let socket = socket.to_str().unwrap();
             let status = cli.agent(&["job", "status", record.id(), "--socket", socket]);
             assert!(out(&status).contains("\"logs_expired\":true"));
@@ -1517,6 +1523,92 @@ command = ["sh", "-c", "while [ ! -e finish ]; do sleep 0.05; done"]
 }
 
 #[test]
+fn job_cleanup_previews_and_removes_only_the_selected_data() {
+    if !native_manager() {
+        return;
+    }
+    let cluster = Cluster::new(1);
+    let id = new_id();
+    fs::write(cluster.source.path().join("relay-jobs.toml"), r#"
+[jobs.build]
+command = ["sh", "-c", "mkdir -p build/cache; printf binary > build/tool; printf cache > build/cache/data; printf stdout; printf stderr >&2"]
+artifacts = ["build/tool"]
+"#).unwrap();
+    let run = cluster.run(&[
+        "job",
+        "run",
+        "build",
+        "--id",
+        &id,
+        "--source",
+        cluster.source(),
+        "--quiet",
+    ]);
+    assert_run(&run, 0, "stdout", "stderr");
+    let record = cluster.coordinator.store.get(&id).unwrap();
+    let workspace = Path::new(&record.workspace);
+    let saved = [&cluster.worker.store, &cluster.coordinator.store];
+    let cleanup = |options: &[&str]| {
+        let mut args = vec!["job", "cleanup", &id];
+        args.extend(options);
+        let result = cluster.run(&args);
+        assert_eq!(code(&result), 0, "{result:?}");
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let preview = cleanup(&["--artifacts"]);
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["worker"], "test");
+    assert_eq!(preview["files"], 2);
+    assert_eq!(preview["bytes"], 12);
+    for store in saved {
+        assert_eq!(fs::read(store.path(&id, "artifacts/0")).unwrap(), b"binary");
+    }
+    let preview = cleanup(&["--workspace-dir", "build/cache/"]);
+    assert_eq!(preview["workspace_dir"], "build/cache");
+    assert_eq!(preview["directories"], 1);
+    assert_eq!(preview["files"], 1);
+    assert_eq!(preview["bytes"], 5);
+    assert!(workspace.join("build/cache/data").exists());
+    let removed = cleanup(&["--workspace-dir", "build/cache", "--apply"]);
+    assert_eq!(removed["applied"], true);
+    assert_eq!(removed["workspace_dir"], "build/cache");
+    assert!(!workspace.join("build/cache").exists());
+    assert!(workspace.join("build/tool").exists());
+    assert_eq!(
+        cleanup(&["--workspace-dir", "build/cache", "--apply"])["directories"],
+        0
+    );
+
+    let destination = scratch();
+    let output = destination.path().to_str().unwrap();
+    let download = ["job", "result", &id, "--output", output];
+    let result = cluster.run(&download);
+    assert_eq!(code(&result), 0, "{result:?}");
+    let removed = cleanup(&["--artifacts", "--apply"]);
+    assert_eq!(removed["applied"], true);
+    assert_eq!(removed["files"], 2);
+    assert_eq!(cleanup(&["--artifacts", "--apply"])["files"], 0);
+    for store in saved {
+        assert!(!store.path(&id, "artifacts/0").exists());
+        assert!(!store.get(&id).unwrap().logs_expired);
+    }
+    assert_eq!(
+        cluster.coordinator.store.get(&id).unwrap().updated,
+        record.updated
+    );
+    assert_eq!(
+        fs::read(destination.path().join("build/tool")).unwrap(),
+        b"binary"
+    );
+    assert_eq!(fs::read(workspace.join("build/tool")).unwrap(), b"binary");
+    let expired = cluster.run(&download);
+    assert_eq!(code(&expired), 1);
+    assert!(out(&expired).contains(r#""state":"expired""#));
+    assert!(err(&expired).contains("artifacts expired by explicit cleanup"));
+    assert_run(&cluster.run(&["job", "logs", &id]), 0, "stdout", "stderr");
+}
+
+#[test]
 fn detached_result_downloads_binary_artifacts_by_job_id() {
     if !native_manager() {
         return;
@@ -1588,7 +1680,7 @@ artifacts = ["junit.xml", "missing", "link"]
     let expired = cluster.run(&download);
     assert_eq!(code(&expired), 1);
     assert!(out(&expired).contains(r#""state":"expired""#));
-    assert!(err(&expired).contains("artifacts expired"));
+    assert!(err(&expired).contains("artifacts expired by retention policy"));
     assert!(!cluster.coordinator.store.path(&id, "artifacts").exists());
 
     let id = new_id();
@@ -1662,6 +1754,46 @@ artifacts = ["tool"]
     assert_eq!(code(&fetch), 0, "{fetch:?}");
     assert!(out(&fetch).contains("tool  available (6 bytes)"));
     assert_eq!(fs::read(output.join("tool")).unwrap(), b"binary");
+    fs::create_dir(source.path().join("target")).unwrap();
+    let refused = cli.run(&[
+        "--socket",
+        &socket,
+        "job",
+        "cleanup",
+        &id,
+        "--workspace-dir",
+        "target",
+        "--apply",
+    ]);
+    assert_eq!(code(&refused), 1);
+    assert!(err(&refused).contains("source checkout"), "{refused:?}");
+    let preview = cli.run(&["--socket", &socket, "job", "cleanup", &id, "--artifacts"]);
+    assert_run(
+        &preview,
+        0,
+        &format!(
+            "Preview: Saved artifacts (logs kept)\nJob: {id}\nWorker: local\nFiles: 2\nBytes: 12\nRun again with --apply to delete.\n"
+        ),
+        "",
+    );
+    let applied = cli.run(&[
+        "--socket",
+        &socket,
+        "job",
+        "cleanup",
+        &id,
+        "--artifacts",
+        "--apply",
+    ]);
+    assert_eq!(code(&applied), 0, "{applied:?}");
+    assert!(out(&applied).starts_with("Removed: Saved artifacts"));
+    assert!(source.path().join("target").is_dir());
+    assert_eq!(fs::read(source.path().join("tool")).unwrap(), b"binary");
+    assert_eq!(fs::read(output.join("tool")).unwrap(), b"binary");
+    for store in [&coordinator.store, &coordinator.local.store] {
+        assert!(store.get(&id).unwrap().artifacts_expired);
+        assert!(!store.path(&id, "artifacts/0").exists());
+    }
 }
 
 #[test]

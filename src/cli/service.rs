@@ -141,6 +141,7 @@ mod native {
             ("socket", text(&paths.socket)),
             ("worker-timeout", settings.worker_timeout.to_string()),
             ("log-retention", settings.retention.logs.to_string()),
+            ("partial-retention", settings.retention.partials.to_string()),
             (
                 "workspace-retention",
                 settings.retention.workspaces.to_string(),

@@ -67,13 +67,18 @@ fn shown(path: &Path) -> String {
     paths::display(&path.to_string_lossy())
 }
 
-fn retention() -> [Arg; 3] {
+fn retention() -> [Arg; 4] {
     let defaults = Retention::default();
     [
         span(
             "log-retention",
             defaults.logs,
             "Keep completed job logs and artifacts for this long; 0 disables expiry; default from [retention] logs when set",
+        ),
+        span(
+            "partial-retention",
+            defaults.partials,
+            "Keep incomplete artifacts this long after a job ends; 0 disables early cleanup; default from [retention] partials when set",
         ),
         span(
             "workspace-retention",
@@ -210,6 +215,24 @@ fn job_commands() -> Command {
                 .arg(id())
                 .arg(flag("wait", "Wait for execution and artifact collection"))
                 .arg(text("output", "Download artifacts to this local directory")),
+        )
+        .subcommand(
+            listed("cleanup")
+                .about("Clean up saved artifacts or a worker build directory")
+                .override_usage("relay-jobs job cleanup <id> (--artifacts | --workspace-dir <dir>) [--apply]")
+                .arg(operand("id", "Finished job ID"))
+                .arg(flag(
+                    "artifacts",
+                    "Select both saved copies. Keep logs",
+                ))
+                .arg(text(
+                    "workspace-dir",
+                    "Select a relative directory in the shared worker workspace. Later jobs may need to rebuild",
+                ))
+                .arg(flag(
+                    "apply",
+                    "Delete selected data. Omit to preview",
+                )),
         )
         .subcommand(
             listed("logs")

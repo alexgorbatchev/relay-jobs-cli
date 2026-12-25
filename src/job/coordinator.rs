@@ -4,6 +4,7 @@
 //! and cancellation of one ID exclude each other with a lock of that ID.
 
 use super::{
+    cleanup::CleanupRequest,
     config::{Config, Retention, WorkerConfig},
     dispatch::Dispatch,
     model::{
@@ -788,6 +789,14 @@ async fn route(
         ["jobs", id, "cancel"] if post && !id.is_empty() => {
             Response::result(coordinator.cancel(&request.context, id).await)
         }
+        ["jobs", id, "cleanup"] if post && !id.is_empty() => {
+            match request.decode::<CleanupRequest>() {
+                Ok(input) => {
+                    Response::result(coordinator.cleanup_job(&request.context, id, input).await)
+                }
+                Err(response) => response,
+            }
+        }
         ["jobs", id, "log"] if request.is_read() && !id.is_empty() => {
             let id = id.to_owned();
             blocking(move || coordinator.store.serve_log(&id, &request)).await
@@ -802,7 +811,9 @@ async fn route(
         ["jobs", id] | ["jobs", id, "log"] if !id.is_empty() => {
             Response::method_not_allowed("GET, HEAD")
         }
-        ["jobs", id, "cancel"] if !id.is_empty() => Response::method_not_allowed("POST"),
+        ["jobs", id, "cancel" | "cleanup"] if !id.is_empty() => {
+            Response::method_not_allowed("POST")
+        }
         ["jobs", id, "artifact"] if !id.is_empty() => Response::method_not_allowed("GET"),
         _ => Response::not_found(),
     }

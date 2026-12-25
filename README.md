@@ -8,7 +8,7 @@
 - **Recover execution:** Reconnect after a lost reply or daemon restart using the same worker and job ID.
 - **Inspect jobs:** Compare queue, source sync and execution times with total duration, state, worker and exit status.
 - **Configure with TOML:** Define workers and service settings in user configuration, and reusable commands in project configuration.
-- **Retain safely:** Expire collected logs and artifacts and remove unused workspaces while keeping active work and duplicate-execution protection.
+- **Clean up selectively** — Preview and remove saved artifacts or a build directory. Maintenance also clears abandoned transfers and expires old output and idle workspaces.
 
 # How It Works
 
@@ -29,6 +29,8 @@ flowchart TB
     O --> ACK[Acknowledge<br/>durable collection]
   end
   subgraph retention[Independent maintenance: startup and hourly]
+    TIMER --> PARTS{Finished 24 hours ago?<br/>Locks free?<br/>Worker copy acknowledged?}
+    PARTS -->|Yes| TRIM[Remove incomplete artifacts]
     TIMER[Cleanup timer] --> LOGS{Finished + 7 days old?<br/>Locks free?<br/>Worker copy acknowledged?}
     LOGS -->|Yes| EXPIRE[Expire logs and artifacts]
     LOGS -->|No| KEEP[Keep and retry later]
@@ -47,7 +49,7 @@ flowchart TB
 - Command stdout/stderr stay separate original byte streams, with no cross-stream ordering guarantee. The generated job ID and CLI diagnostics go to stderr. `--quiet` omits the ID prefix. Human job receipts use labeled text and worker listings use tables; `AGENT=1` selects compact JSON receipts/listings and compact help and diagnostics. Command bytes remain unchanged. Displayed home paths use `~`; stored and subprocess paths stay absolute.
 - Exit status matches the command. Cancellation returns 130; infrastructure failure or lost execution returns 125; CLI/API errors return 1. A missing execution unit without a completion receipt is reported as lost and is not replayed.
 - Receipts, mirrored logs and artifact copies live under `$XDG_STATE_HOME/relay-jobs`; workspaces live under `$XDG_CACHE_HOME/relay-jobs`. Without overrides, worker agents use separate `relay-jobs-worker` directories. Bases default to `~/.local/state` and `~/.cache`.
-- Maintenance runs at startup and hourly: completed logs and artifacts expire after seven days; tracked idle workspaces after thirty days. Worker logs and artifacts require durable collection acknowledgment. Receipts, execution markers, and lock files stay indefinitely. Expired log and artifact requests fail with HTTP 410. Workspace deletion includes excluded dependencies inside it; bootstrap them again on the next job.
+- Maintenance runs at startup and hourly. By default, incomplete artifacts expire 24 hours after a job ends, completed output after seven days and tracked idle workspaces after thirty days. Workers wait for the coordinator to acknowledge durable collection before deleting output. Receipts, execution markers and lock files stay indefinitely. Requests for expired output return HTTP 410.
 - Jobs execute with the worker account's permissions and explicitly configured job environment. They are trusted workloads, without a sandbox, TTY, or interactive stdin. Keep source files stable during sync; reads are not a filesystem snapshot.
 
 # Installation
@@ -82,6 +84,7 @@ slots = 2
 
 [retention]
 logs = "168h"
+partials = "24h"
 workspaces = "720h"
 interval = "1h"
 ```
@@ -169,6 +172,37 @@ Run `relay-jobs job run macos-release --detach` and use the same result command
 to download the binary. A release job can instead declare the signed package
 its release script produces.
 
+## Clean up a finished job
+
+Use the job ID to preview either operation. Add `--apply` to the command you
+want to run.
+
+```sh
+relay-jobs job cleanup JOB_ID --artifacts
+relay-jobs job cleanup JOB_ID --workspace-dir target
+```
+
+`--artifacts` removes saved copies from the assigned worker and coordinator.
+Download anything you need first. The result still lists the files as
+`expired`. Logs, receipts, workspace files and existing downloads stay intact.
+If the worker is unreachable, the coordinator keeps its copy. Retry with the
+same job ID when the worker is available.
+
+`--workspace-dir target` removes the current `target` tree in the worker's
+shared workspace, including files from later builds. The next job may need
+to rebuild. Choose a literal relative directory such as `build/cache`.
+Cleanup refuses active or locked workspaces, paths through symlinks and
+local fallback checkouts. Saved artifacts remain downloadable.
+
+The preview counts files and logical bytes, including both copies of saved
+artifacts. Applying cleanup checks the current contents again. A repeat
+with nothing left reports zero.
+
+Set `[retention] partials` on each service to change how long to keep
+interrupted artifact copies after a job finishes. `"0"` disables this early
+cleanup. Normal output expiry still removes the entire artifact store for
+that job. Unfinished transfers can resume after a restart.
+
 ## Coordinator maintenance
 
 ```sh
@@ -234,7 +268,9 @@ Help lists each command's variables. Jobs never inherit the client's environment
 
 CLI flags override TOML, and help names the TOML key that supplies each default. Missing default configuration is optional for commands that do not need a worker list; an explicitly selected missing file fails. Unknown TOML keys fail. Relative TOML paths resolve from the configuration file and expand a leading `~`; CLI paths resolve from the caller's directory.
 
-Upgrade the CLI, coordinator, and workers together for artifact support. Existing job receipts remain readable.
+Upgrade the CLI, coordinator and workers together before using cleanup.
+Existing receipts remain readable. Older binaries reject receipts that
+record separate artifact expiry.
 
 `relay-jobs worker serve`, `relay-jobs coordinator serve`, and `relay-jobs service install`:
 
@@ -304,6 +340,14 @@ match and otherwise left in place. Interrupting `job result --wait` leaves the
 job running. Build and test failures can still return declared files such as
 JUnit reports. Use regular files within the workspace and use literal paths.
 
+`relay-jobs job cleanup <id>` requires exactly one of `--artifacts` and `--workspace-dir`.
+
+| Flag | Short | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--artifacts` | — | `false` | Select saved artifact copies and keep the logs |
+| `--workspace-dir <dir>` | — | — | Select one directory relative to the shared worker workspace |
+| `--apply` | — | `false` | Delete the selected data after checking the current contents |
+
 `relay-jobs job logs <id>`:
 
 | Flag | Short | Default | Description |
@@ -321,6 +365,7 @@ JUnit reports. Use regular files within the workspace and use literal paths.
 | Flag | Short | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--log-retention <duration>` | — | `168h0m0s` | Completed log and artifact lifetime; `0` disables expiry |
+| `--partial-retention <duration>` | — | `24h0m0s` | Incomplete artifact lifetime after completion. `0` disables early removal |
 | `--workspace-retention <duration>` | — | `720h0m0s` | Idle workspace lifetime; `0` disables expiry |
 | `--cleanup-interval <duration>` | — | `1h0m0s` | Positive maintenance interval |
 

@@ -16,6 +16,8 @@ slots = 2
 
 [retention]
 logs = "168h"
+# Remove incomplete artifact copies after the job ends. Use "0" to skip early cleanup.
+partials = "24h"
 workspaces = "720h"
 interval = "1h"
 

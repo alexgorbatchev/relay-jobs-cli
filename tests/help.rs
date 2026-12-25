@@ -46,7 +46,7 @@ fn command_paths() -> Vec<Vec<String>> {
 fn every_agent_screen_opens_with_the_skill_alert() {
     let cli = Cli::new();
     let paths = command_paths();
-    assert_eq!(paths.len(), 21);
+    assert_eq!(paths.len(), 22);
     let mut screens = Vec::new();
     for path in &paths {
         let mut flag = path.clone();
@@ -117,6 +117,7 @@ fn help_states_effective_paths_and_types() {
         "  --cache string: Worker workspace directory; default from [paths] cache when set (default: \"~/.cache/relay-jobs-worker\")",
         "  --slots int: Maximum concurrent jobs; default from [worker] slots when set (default: \"1\")",
         "  --log-retention duration: Keep completed job logs and artifacts for this long; 0 disables expiry; default from [retention] logs when set (default: \"168h0m0s\")",
+        "  --partial-retention duration: Keep incomplete artifacts this long after a job ends; 0 disables early cleanup; default from [retention] partials when set (default: \"24h0m0s\")",
         "  - PATH: Finds rsync, native and required tools; jobs get it",
     ] {
         assert!(screen.lines().any(|printed| printed == line), "{screen}");
