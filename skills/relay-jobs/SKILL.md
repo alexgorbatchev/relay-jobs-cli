@@ -4,7 +4,7 @@ description: Use when submitting remote commands, configuring workers, retrievin
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-22 22:15
-  last_modified: 2026-12-23 19:00
+  last_modified: 2026-12-25 07:29
   status: current
 ---
 
@@ -131,7 +131,7 @@ Durable receipts, newest first, without probing workers; same fields as `job sta
 
 ## `relay-jobs job status <id>`
 
-Receipt with `id`, `state`, `worker`, `duration` (submission to terminal update, ms precision), `exit_code`, optional `error`, and `logs_expired: true` after cleanup. A worker outage after submission leaves the job pending reconciliation; do not start another copy. `lost` means the execution unit vanished without a receipt; repair the worker and recheck before submitting a new ID. Unknown IDs report `job <id> not found`.
+Receipt with `id`, `state`, `worker`, `duration` (submission to terminal update or current query, ms precision), `exit_code` (`-1` in JSON, `pending` in human output until the job ends), optional `error`, and `logs_expired: true` after cleanup. Agent JSON adds integer milliseconds when measured. `queue_ms` ends at reservation, `sync_ms` covers the source sync attempt, and `execution_ms` covers supervised execution including setup inside the command. Local fallback skips sync. Missing means unmeasured, zero means rounded to zero. Use `duration` for the total including collection. Older binaries reject stored receipts with timings. A worker outage after submission leaves the job pending reconciliation; do not start another copy. `lost` means the execution unit vanished without a receipt; repair the worker and recheck before submitting a new ID. Unknown IDs report `job <id> not found`.
 
 ## `relay-jobs job result <id>`
 

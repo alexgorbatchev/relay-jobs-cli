@@ -1,6 +1,7 @@
 //! Requests, durable receipts and the values workers and coordinators exchange.
 
 use crate::{
+    duration::Span,
     error::{Error, Result},
     json::{Shape, Shaped},
     paths,
@@ -260,6 +261,35 @@ impl Artifact {
     ]);
 }
 
+/// Completed measurements. A missing observation differs from a measured zero.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Timings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_ms: Option<u64>,
+}
+
+impl Timings {
+    const FIELDS: Shape = Shape::Object(&[
+        ("queue_ms", Shape::Leaf),
+        ("sync_ms", Shape::Leaf),
+        ("execution_ms", Shape::Leaf),
+    ]);
+
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Span's signed nanosecond range always fits in u64 milliseconds.
+pub(super) fn elapsed_ms(elapsed: impl Into<Span>) -> u64 {
+    elapsed.into().round_to_millis().to_std().as_millis() as u64
+}
+
 /// A job's durable receipt, on a coordinator or a worker.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
@@ -285,6 +315,8 @@ pub struct Record {
     pub sync_rsync: String,
     pub created: Timestamp,
     pub updated: Timestamp,
+    #[serde(skip_serializing_if = "Timings::is_empty")]
+    pub timings: Timings,
     #[serde(skip_serializing_if = "is_false")]
     pub logs_collected: bool,
     #[serde(skip_serializing_if = "is_false")]
@@ -311,6 +343,7 @@ impl Shaped for Record {
         ("sync_rsync", Shape::Leaf),
         ("created", Shape::Leaf),
         ("updated", Shape::Leaf),
+        ("timings", Timings::FIELDS),
         ("logs_collected", Shape::Leaf),
         ("logs_expired", Shape::Leaf),
         ("artifacts", Shape::List(&Artifact::FIELDS)),
@@ -330,6 +363,8 @@ pub struct Summary {
     pub exit_code: i32,
     pub created: Timestamp,
     pub updated: Timestamp,
+    #[serde(skip_serializing_if = "Timings::is_empty")]
+    pub timings: Timings,
     #[serde(skip_serializing_if = "is_false")]
     pub logs_expired: bool,
 }
@@ -343,6 +378,7 @@ impl Shaped for Summary {
         ("exit_code", Shape::Leaf),
         ("created", Shape::Leaf),
         ("updated", Shape::Leaf),
+        ("timings", Timings::FIELDS),
         ("logs_expired", Shape::Leaf),
     ]);
 }
@@ -357,6 +393,7 @@ impl From<Record> for Summary {
             exit_code: record.exit_code,
             created: record.created,
             updated: record.updated,
+            timings: record.timings,
             logs_expired: record.logs_expired,
         }
     }
@@ -373,6 +410,13 @@ fn terminal(state: &str) -> bool {
 }
 
 impl Record {
+    /// Both timestamps belong to the coordinator, even across a restart.
+    pub(super) fn reserved_at(&mut self, now: Timestamp) {
+        if !self.created.is_zero() && now >= self.created {
+            self.timings.queue_ms = Some(elapsed_ms(now.since(self.created)));
+        }
+    }
+
     pub fn id(&self) -> &str {
         &self.request.id
     }
@@ -550,6 +594,40 @@ mod tests {
             change(&mut changed);
             assert_eq!(changed.validate().unwrap_err().message(), reason);
         }
+    }
+
+    #[test]
+    fn reservation_uses_only_a_valid_coordinator_interval() {
+        let now = Timestamp::utc();
+        for (created, expected) in [
+            (Timestamp::default(), None),
+            (now.plus(Span::from_secs(1)), None),
+            (now, Some(0)),
+            (now.plus(Span::from_nanos(-499_999)), Some(0)),
+            (now.plus(Span::from_nanos(-500_000)), Some(1)),
+        ] {
+            let mut record = Record {
+                created,
+                ..Default::default()
+            };
+            record.reserved_at(now);
+            assert_eq!(record.timings.queue_ms, expected);
+        }
+    }
+
+    #[test]
+    fn timing_fields_follow_the_receipt_decoding_rules() {
+        let data = br#"{"timings":{"QUEUE_MS":0,"sync_ms":null,"new_field":2}}"#;
+        assert!(
+            json::decode_strict::<Record>(data)
+                .unwrap_err()
+                .contains("new_field")
+        );
+        let record = json::decode_reply::<Record>(data).unwrap();
+        assert_eq!(record.timings.queue_ms, Some(0));
+        assert_eq!(record.timings.sync_ms, None);
+        assert_eq!(json::encode(&record.timings).unwrap(), r#"{"queue_ms":0}"#);
+        assert!(json::decode_strict::<Record>(br#"{"timings":{"sync_ms":-1}}"#).is_err());
     }
 
     #[test]

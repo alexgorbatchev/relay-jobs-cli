@@ -4,7 +4,7 @@ use super::table;
 use crate::{
     duration::Span,
     error::{Error, Result},
-    job::model::{PROTOCOL, Record, Summary, WorkerReceipt},
+    job::model::{PROTOCOL, Record, Summary, Timings, WorkerReceipt},
     json, paths,
     timestamp::Timestamp,
 };
@@ -125,6 +125,8 @@ pub struct JobReceipt {
     pub state: String,
     pub worker: String,
     pub duration: String,
+    #[serde(flatten)]
+    pub timings: Timings,
     pub exit_code: i32,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub error: String,
@@ -151,6 +153,7 @@ impl JobReceipt {
             state: record.state.clone(),
             worker: record.worker.clone(),
             duration: elapsed.round_to_millis().to_string(),
+            timings: record.timings,
             exit_code: record.exit_code,
             error: paths::display(&record.error),
             logs_expired: record.logs_expired,
@@ -164,9 +167,24 @@ impl JobReceipt {
             &self.worker
         };
         let mut text = format!(
-            "Job: {}\nState: {}\nWorker: {worker}\nDuration: {}\nExit code: {}\n",
-            self.id, self.state, self.duration, self.exit_code
+            "Job: {}\nState: {}\nWorker: {worker}\nDuration: {}\n",
+            self.id, self.state, self.duration
         );
+        for (label, measured) in [
+            ("Queue", self.timings.queue_ms),
+            ("Source sync", self.timings.sync_ms),
+            ("Execution", self.timings.execution_ms),
+        ] {
+            if let Some(ms) = measured {
+                let span = Span::from(std::time::Duration::from_millis(ms));
+                text.push_str(&format!("{label}: {span}\n"));
+            }
+        }
+        if self.exit_code == -1 {
+            text.push_str("Exit code: pending\n");
+        } else {
+            text.push_str(&format!("Exit code: {}\n", self.exit_code));
+        }
         if self.logs_expired {
             text.push_str("Logs: expired\n");
         }

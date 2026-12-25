@@ -8,7 +8,8 @@ use super::{
     dispatch::Dispatch,
     model::{
         CANCEL_TIMEOUT, CANCELED, CANCELED_EXIT, CANCELING, CONNECT_TIMEOUT, Health, PREPARED,
-        Paths, QUEUED, Record, Request, STARTING, SYNCING, Spec, Summary, WorkerReceipt, valid_id,
+        Paths, QUEUED, Record, Request, STARTING, SYNCING, Spec, Summary, WorkerReceipt,
+        elapsed_ms, valid_id,
     },
     server::{self, Response, Service, TaskHandler},
     store::Store,
@@ -32,6 +33,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    time::Instant,
 };
 use tokio::sync::{Mutex as TaskMutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
@@ -427,12 +429,16 @@ impl Coordinator {
                     prepared.state
                 )));
             }
+            record.reserved_at(Timestamp::utc());
             self.leave_worker_queues(record.id());
             record.worker.clone_from(&transport.config.name);
             record.state = SYNCING.into();
             record.workspace.clone_from(&prepared.workspace);
             self.save(record).await?;
-            if let Err(error) = sync_workspace(context, transport, &prepared, LEASE_REFRESH).await {
+            let start = Instant::now();
+            let synced = sync_workspace(context, transport, &prepared, LEASE_REFRESH).await;
+            record.timings.sync_ms = Some(elapsed_ms(start.elapsed()));
+            if let Err(error) = synced {
                 // No execution has been requested. Release the reservation before
                 // considering another host. Synchronization failures may be
                 // permissions or invalid exclusions, so they never run locally.
@@ -503,6 +509,7 @@ impl Coordinator {
             Err(error) if error.api_status() == Some(409) => return Ok(()),
             Err(error) => return Err(error),
         };
+        record.reserved_at(Timestamp::utc());
         record.worker = "local".into();
         record.workspace = prepared.workspace;
         record.state = STARTING.into();

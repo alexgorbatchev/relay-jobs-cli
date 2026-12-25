@@ -4,7 +4,7 @@ use super::{
     artifacts, backend, docker,
     model::{
         CANCELED, CANCELED_EXIT, CANCELING, FAILED, INFRASTRUCTURE_EXIT, RUNNING, Record, STARTING,
-        SUCCEEDED, valid_id,
+        SUCCEEDED, elapsed_ms, valid_id,
     },
     store::{Lock, Store},
 };
@@ -18,6 +18,7 @@ use std::{
     fs::OpenOptions,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 pub fn execute(context: &Context, store: &Store, id: &str) -> Result<()> {
@@ -36,6 +37,7 @@ pub fn execute(context: &Context, store: &Store, id: &str) -> Result<()> {
     record.state = RUNNING.into();
     store.put(&record)?;
     drop(lock);
+    let start = Instant::now();
     let (code, failure) = if let Some(image) = &record.request.spec.docker_image {
         let result = docker::run(context, store, &record, image);
         // Cancellation can interrupt Docker cleanup. Leave the receipt
@@ -50,6 +52,7 @@ pub fn execute(context: &Context, store: &Store, id: &str) -> Result<()> {
         let _annotation = super::workload::Published::for_process(&record, std::process::id());
         backend::run_command(context, store, &record)
     };
+    let elapsed = start.elapsed();
     let outputs = if failure.is_none() && context.error().is_none() {
         artifacts::capture(context, store, &record)
     } else {
@@ -60,6 +63,9 @@ pub fn execute(context: &Context, store: &Store, id: &str) -> Result<()> {
     if current.state == CANCELING || context.error().is_some() {
         current.finish(CANCELED, CANCELED_EXIT);
     } else {
+        if failure.is_none() {
+            current.timings.execution_ms = Some(elapsed_ms(elapsed));
+        }
         current.artifacts = outputs;
         current.finish(if code == 0 { SUCCEEDED } else { FAILED }, code);
     }

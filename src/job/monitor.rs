@@ -160,8 +160,11 @@ impl Coordinator {
         }
         latest.worker.clone_from(&record.worker);
         latest.submitted = record.submitted;
-        // The coordinator owns submission time; the worker creates its receipt later.
+        // Only execution is measured on the worker. Keep the coordinator's
+        // observations even when the first poll already finds a terminal job.
         latest.created = record.created;
+        latest.timings.queue_ms = record.timings.queue_ms;
+        latest.timings.sync_ms = record.timings.sync_ms;
         if latest.terminal() && !self.copy_artifacts(context, &mut latest).await? {
             return Ok(false);
         }

@@ -237,6 +237,7 @@ fn docker_client_loss_holds_both_slots_across_worker_restart_and_outage() {
     wait(|| coordinator.store.get(&first.id), &["lost"]);
     let completed = wait(|| coordinator.store.get(&third.id), &["failed"]);
     assert_eq!(completed.exit_code, 23);
+    assert!(completed.timings.execution_ms.is_some());
     assert_eq!(
         fs::read(coordinator.store.path(&third.id, "stdout")).unwrap(),
         b"stdout\xff"

@@ -354,6 +354,7 @@ fn unrunnable_commands_fail_with_infrastructure_status() {
         worker.store.put(&record).unwrap();
         execute(&background(), &worker.store, record.id()).unwrap();
         let finished = worker.store.get(record.id()).unwrap();
+        assert_eq!(finished.timings.execution_ms, None, "{name}");
         assert_eq!(
             (finished.state.as_str(), finished.exit_code),
             ("failed", 125),

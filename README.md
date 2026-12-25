@@ -6,7 +6,7 @@
 - **Reuse remote workspaces:** Synchronize dirty and untracked source, deletions, and file modes while preserving configured dependency directories.
 - **Schedule across workers:** Match by operating system, worker name, labels, and required tools. Prefer lower CPU use among workers with free slots.
 - **Recover execution:** Reconnect after a lost reply or daemon restart using the same worker and job ID.
-- **Inspect jobs:** List durable receipts and read elapsed duration, state, worker, and exit status.
+- **Inspect jobs:** Compare queue, source sync and execution times with total duration, state, worker and exit status.
 - **Configure with TOML:** Define workers and service settings in user configuration, and reusable commands in project configuration.
 - **Retain safely:** Expire collected logs and artifacts and remove unused workspaces while keeping active work and duplicate-execution protection.
 
@@ -384,7 +384,18 @@ Run `relay-jobs job list` to list the 50 newest coordinator receipts, newest sub
 
 Keep the printed job ID. Query `relay-jobs job result <id>` for the receipt and artifact list, query `relay-jobs job status <id>` for the receipt, replay `relay-jobs job logs <id>`, or reconnect with `relay-jobs job logs <id> --follow`. Cancel with `relay-jobs job cancel <id>`. SIGINT/SIGTERM/SIGHUP while following requests cancellation. An unreachable worker leaves cancellation pending until recovery; do not submit another copy merely because a reply was lost.
 
-Receipts include ID, state, worker, duration, exit code, optional error, and log-expiry status. Duration includes queueing, synchronization, and execution from submission until the terminal receipt update, or until the query for active jobs. It is a duration string rounded to milliseconds, such as `1.25s`. Human output uses labeled fields; agent output uses a JSON object for one receipt or an array for `job list`.
+Receipts include ID, state, worker, duration, exit code, optional error and log-expiry status. Human output uses labeled fields. Agent output uses a JSON object for one receipt or an array for `job list`. Until the job ends, the exit code appears as `pending` in human output and `-1` in JSON.
+
+| Human label | Agent field | What it measures |
+| --- | --- | --- |
+| Duration | `duration` | Total time on the coordinator from submission to the final update or current query, rounded to milliseconds (for example, `1.25s`). |
+| Queue | `queue_ms` | Submission through a confirmed reservation, including dispatch pauses, worker probes and waits for a free slot. |
+| Source sync | `sync_ms` | The coordinator's source sync attempt, including a failed transfer. Local fallback skips this step. |
+| Execution | `execution_ms` | The worker's supervised run, including launch, dependency installs or waits inside the command, and backend cleanup. Excludes artifact capture and collection. |
+
+The three optional measurements are whole milliseconds in JSON. Zero means a measurement rounded to zero. A missing field means no measurement, as on older receipts, unfinished stages or an interrupted command. Completed commands with nonzero exit codes still report execution time. Each machine measures its own work. Use `duration` for the total because it also covers handoffs, polling and output collection.
+
+Upgrade the CLI, coordinator and workers together to see every measurement. The new version reads existing receipts. Older binaries reject stored receipts with timings. Before rolling back, drain jobs and preserve the new state separately. Use compatible state with the older version.
 
 Invalid commands and output-write failures exit nonzero. Human help follows the terminal width or `COLUMNS`, falling back to 80 columns for redirected output; agent help stays untruncated.
 

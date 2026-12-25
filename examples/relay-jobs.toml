@@ -1,6 +1,6 @@
 # Submit: relay-jobs job run test
 # Inspect: relay-jobs job list; relay-jobs job result <id> --wait
-# Set AGENT=1 for JSON receipts and listings; duration includes queueing and sync.
+# AGENT=1 reports total duration plus queue_ms, sync_ms and execution_ms when measured.
 [jobs.test]
 command = ["just", "test-local"]
 platform = "linux"

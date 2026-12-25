@@ -133,10 +133,14 @@ fn offline_jobs_fail_or_fall_back_as_asked() {
         let record = wait(|| offline.store.get(&request.id), &[want]);
         if policy == "local" {
             assert_eq!(record.worker, "local");
+            assert!(record.timings.queue_ms.is_some());
+            assert_eq!(record.timings.sync_ms, None);
+            assert!(record.timings.execution_ms.is_some());
             assert_eq!(record.workspace, request.source);
             let out = fs::read(offline.store.path(&request.id, "stdout")).unwrap();
             assert_eq!(out, b"fallback");
         } else {
+            assert_eq!(record.timings, Default::default());
             assert_eq!(
                 record.error,
                 "no reachable worker; local fallback is disabled"
@@ -171,8 +175,11 @@ fn local_fallback_queues_and_cancels() {
         canceled.updated,
         local.store.get(&first.id).unwrap().updated
     );
+    assert!(canceled.timings.queue_ms.is_some());
+    assert_eq!(canceled.timings.execution_ms, None);
     let record = wait(|| local.store.get(&second.id), &["succeeded"]);
     assert_eq!(record.worker, "local");
+    assert!(record.timings.queue_ms.unwrap() >= 100);
 }
 
 #[test]
@@ -207,6 +214,12 @@ fn a_lost_start_reply_is_never_replayed() {
     block_on(coordinator.submit(&coordinator.context, &request)).unwrap();
     let record = wait(|| coordinator.store.get(&request.id), &["succeeded"]);
     assert_eq!(record.worker, "first");
+    assert!(record.timings.queue_ms.is_some() && record.timings.sync_ms.is_some());
+    assert!(record.timings.execution_ms.unwrap() >= 100);
+    assert_eq!(
+        record.timings.execution_ms,
+        first.store.get(&request.id).unwrap().timings.execution_ms
+    );
     let count = fs::read(Path::new(&record.workspace).join("count")).unwrap();
     assert_eq!(count, b"execution");
     assert!(
@@ -258,7 +271,9 @@ fn dispatch_pause_waits_for_sync_and_start_and_survives_restart() {
         "printf begun; until [ -e go ]; do sleep .05; done; printf done",
     ]);
     block_on(first.submit(&first.context, &running)).unwrap();
-    wait(|| first.store.get(&running.id), &["syncing"]);
+    let syncing = wait(|| first.store.get(&running.id), &["syncing"]);
+    assert!(syncing.timings.queue_ms.is_some());
+    assert_eq!(syncing.timings.sync_ms, None);
 
     let rpc = relay_jobs::job::rpc::Rpc::new(&endpoint.socket);
     let status = || {
@@ -279,9 +294,13 @@ fn dispatch_pause_waits_for_sync_and_start_and_survives_restart() {
     let queued_request = queued.request(&["printf", "after resume"]);
     let accepted = block_on(first.submit(&first.context, &queued_request)).unwrap();
     assert_eq!(accepted.state, "queued");
+    assert_eq!(accepted.timings, Default::default());
 
     fs::write(worker.dir.path().join("sync"), "").unwrap();
-    wait(|| first.store.get(&running.id), &["starting"]);
+    let starting = wait(|| first.store.get(&running.id), &["starting"]);
+    assert_eq!(starting.timings.queue_ms, syncing.timings.queue_ms);
+    assert!(starting.timings.sync_ms.is_some());
+    assert_eq!(starting.timings.execution_ms, None);
     assert!(pausing.try_wait().unwrap().is_none());
     assert!(!status().ready);
     start.store(true, Ordering::Release);
@@ -292,6 +311,7 @@ fn dispatch_pause_waits_for_sync_and_start_and_survives_restart() {
     assert!(paused.status.success(), "{paused:?}");
     assert_json(&paused.stdout, true, true, 0);
     let record = wait(|| first.store.get(&running.id), &["running"]);
+    assert_eq!(record.timings, starting.timings);
     assert_eq!(first.store.get(&queued_request.id).unwrap().state, "queued");
     endpoint.stop().unwrap();
     drop(first);
@@ -303,7 +323,10 @@ fn dispatch_pause_waits_for_sync_and_start_and_survives_restart() {
     assert!(paused.status.success(), "{paused:?}");
     assert_json(&paused.stdout, true, true, 0);
     fs::write(Path::new(&record.workspace).join("go"), "").unwrap();
-    wait(|| second.store.get(&running.id), &["succeeded"]);
+    let done = wait(|| second.store.get(&running.id), &["succeeded"]);
+    assert_eq!(done.timings.queue_ms, starting.timings.queue_ms);
+    assert_eq!(done.timings.sync_ms, starting.timings.sync_ms);
+    assert!(done.timings.execution_ms.is_some());
     assert_eq!(
         fs::read(second.store.path(&running.id, "stdout")).unwrap(),
         b"begundone"
@@ -313,12 +336,18 @@ fn dispatch_pause_waits_for_sync_and_start_and_survives_restart() {
         "queued"
     );
 
+    let paused_ms = Timestamp::utc()
+        .since(accepted.created)
+        .to_std()
+        .as_millis();
     let resumed = client.agent(&["--socket", &socket, "coordinator", "resume"]);
     assert!(resumed.status.success(), "{resumed:?}");
     let resumed: serde_json::Value = serde_json::from_slice(&resumed.stdout).unwrap();
     assert_eq!(resumed["paused"], false);
     assert_eq!(resumed["ready"], false);
-    wait(|| second.store.get(&queued_request.id), &["succeeded"]);
+    let done = wait(|| second.store.get(&queued_request.id), &["succeeded"]);
+    assert!(u128::from(done.timings.queue_ms.unwrap()) >= paused_ms);
+    assert!(done.timings.sync_ms.is_some() && done.timings.execution_ms.is_some());
     assert_eq!(
         fs::read(second.store.path(&queued_request.id, "stdout")).unwrap(),
         b"after resume"
@@ -436,6 +465,7 @@ fn interrupted_synchronization_fails_without_running() {
         coordinator.start(&coordinator.context).unwrap();
         let failed = wait(|| coordinator.store.get(record.id()), &["failed"]);
         assert_eq!(failed.exit_code, 125);
+        assert_eq!(failed.timings, Default::default());
         let said = "coordinator interrupted source sync; command was not submitted";
         if answered {
             assert_eq!(failed.error, said, "{name}");
@@ -572,6 +602,10 @@ fn dispatch_failures_stay_on_one_side_of_execution() {
         };
         let record = wait(|| coordinator.store.get(&request.id), &[want]);
         mode(source.path(), 0o700);
+        if denied {
+            assert!(record.timings.queue_ms.is_some() && record.timings.sync_ms.is_some());
+            assert_eq!(record.timings.execution_ms, None);
+        }
         match mode_name {
             "reserve connection lost" => assert_eq!(record.worker, "second"),
             "cleanup reply lost" => {

@@ -163,10 +163,17 @@ fn jobs_run_with_exact_output_and_status() {
     let receipt: Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(receipt["state"], "failed");
     assert_eq!(receipt["exit_code"], 37);
+    for phase in ["queue_ms", "sync_ms", "execution_ms"] {
+        assert!(receipt[phase].is_u64(), "{phase}: {receipt}");
+    }
     let result = cluster.run(&["job", "result", &id, "--wait"]);
     assert_eq!(code(&result), 37);
-    let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(receipt["artifacts"], serde_json::json!([]));
+    let mut result: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(
+        result.as_object_mut().unwrap().remove("artifacts"),
+        Some(json!([]))
+    );
+    assert_eq!(result, receipt);
     assert_run(&cluster.run(&["job", "logs", &id]), 0, "byte exact", "err");
     let follow = cluster.run(&["job", "logs", &id, "--follow"]);
     assert_run(&follow, 37, "byte exact", "err");
@@ -218,7 +225,15 @@ fn jobs_run_with_exact_output_and_status() {
     );
     let canceled = cluster.run(&["job", "cancel", &detached]);
     assert_eq!(code(&canceled), 0);
-    assert!(out(&canceled).contains("\"state\":\"canceled\""));
+    let canceled: Value = serde_json::from_slice(&canceled.stdout).unwrap();
+    assert_eq!(canceled["state"], "canceled");
+    assert!(canceled["queue_ms"].is_u64() && canceled["sync_ms"].is_u64());
+    assert!(canceled.get("execution_ms").is_none());
+    let saved = cluster.run(&["job", "status", &detached]);
+    assert_eq!(
+        canceled,
+        serde_json::from_slice::<Value>(&saved.stdout).unwrap()
+    );
 
     // The quick job is the newest.
     let quick = cluster.run(&["job", "exec", "--source", source, "--quiet", "--", "true"]);
@@ -228,6 +243,7 @@ fn jobs_run_with_exact_output_and_status() {
     assert_eq!(list.len(), 5);
     assert_eq!(list[0]["state"], "succeeded");
     assert_eq!(list.last().unwrap()["id"], id);
+    assert!(list[0]["execution_ms"].is_u64());
     // Infrastructure failures end with their message and status.
     let refused = cluster.run(&[
         "job",
@@ -445,6 +461,43 @@ fn receipt(id: &str, state: &str, created: Timestamp, updated: Timestamp) -> Rec
 }
 
 #[test]
+fn receipts_show_measured_zero_and_omit_missing_stages() {
+    let dir = scratch();
+    let coordinator = coordinator(dir.path(), vec![]);
+    let api = Endpoint::service(coordinator::handler(&coordinator, &coordinator.context));
+    let cli = Cli::new();
+    let socket = api.socket_text();
+    let created = Timestamp::utc().plus(Span::from_hours(-1));
+    let mut record = receipt("d", "failed", created, created.plus(Span::from_secs(3)));
+    record.worker = "local".into();
+    record.timings.queue_ms = Some(0);
+    record.timings.execution_ms = Some(1250);
+    coordinator.store.replace(&record).unwrap();
+    let human = format!(
+        "Job: {}\nState: failed\nWorker: local\nDuration: 3s\nQueue: 0s\nExecution: 1.25s\nExit code: 7\n",
+        record.id()
+    );
+    let json = json!({
+        "id": record.id(), "state": "failed", "worker": "local", "duration": "3s",
+        "queue_ms": 0, "execution_ms": 1250, "exit_code": 7
+    });
+    let status = ["--socket", &socket, "job", "status", record.id()];
+    assert_run(&cli.run(&status), 0, &human, "");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli.agent(&status).stdout).unwrap(),
+        json
+    );
+    let list = ["--socket", &socket, "job", "list"];
+    assert_run(&cli.run(&list), 0, &human, "");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli.agent(&list).stdout).unwrap(),
+        json!([json])
+    );
+    let result = ["--socket", &socket, "job", "result", record.id()];
+    assert_run(&cli.run(&result), 0, &(human + "Artifacts: none\n"), "");
+}
+
+#[test]
 fn receipts_are_presented_newest_first() {
     let dir = scratch();
     let empty = coordinator(&dir.path().join("empty"), vec![]);
@@ -468,7 +521,8 @@ fn receipts_are_presented_newest_first() {
     old.logs_expired = true;
     old.worker = "build".into();
     let newer = created.plus(Span::from_secs(60));
-    let newer = receipt("b", "running", newer, newer);
+    let mut newer = receipt("b", "running", newer, newer);
+    newer.exit_code = -1;
     let mut tied = newer.clone();
     tied.request.id = "c".repeat(32);
     for record in [&tied, &old, &newer] {
@@ -483,9 +537,11 @@ fn receipts_are_presented_newest_first() {
     );
     assert!(human.ends_with(&format!("\n\n{old_text}")), "{human}");
     assert!(human.contains("Worker: unassigned\n"));
+    assert_eq!(human.matches("Exit code: pending\n").count(), 2);
     let agent = cli.agent(&list);
     let rows: Vec<Value> = serde_json::from_slice(&agent.stdout).unwrap();
     assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["exit_code"], -1);
     let limited = [&list[..], &["--limit", "1"]].concat();
     let newest = cli.run(&limited);
     assert!(out(&newest).starts_with(&format!("Job: {}\n", newer.id())));

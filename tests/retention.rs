@@ -193,6 +193,7 @@ fn output_is_acknowledged_only_once_it_is_durable() {
     let source = Source::new();
     let mut record = retained(&worker, &source, "succeeded", 8 * DAY);
     record.logs_collected = false;
+    record.timings.execution_ms = Some(273);
     save(&worker.store, &record);
     let data = b"\0\xff\n".repeat(usize::try_from(MAX_LOG_BATCH).unwrap() / 3 + 1);
     fs::write(worker.store.path(record.id(), "stdout"), &data).unwrap();
@@ -209,7 +210,12 @@ fn output_is_acknowledged_only_once_it_is_durable() {
     };
     let first = open();
     record.worker = "worker".into();
-    record.state = "running".into();
+    // The worker finished between polls. Its clock is a day ahead, and the
+    // coordinator has not seen the command start or measured its runtime.
+    record.state = "starting".into();
+    record.timings.queue_ms = Some(3000);
+    record.timings.sync_ms = Some(0);
+    record.timings.execution_ms = None;
     record.submitted = true;
     record.created = later(-9 * DAY);
     let submitted = record.created;
@@ -224,6 +230,9 @@ fn output_is_acknowledged_only_once_it_is_durable() {
     assert!(block_on(second.observe(&background(), &mut record)).unwrap());
     let persisted = second.store.get(record.id()).unwrap();
     assert_eq!(persisted.created, submitted);
+    assert_eq!(persisted.timings.queue_ms, Some(3000));
+    assert_eq!(persisted.timings.sync_ms, Some(0));
+    assert_eq!(persisted.timings.execution_ms, Some(273));
     assert!(worker.store.get(record.id()).unwrap().logs_collected);
     let copy = second.store.path(record.id(), "stdout");
     assert!(fs::read(&copy).unwrap() == data);
@@ -235,6 +244,8 @@ fn output_is_acknowledged_only_once_it_is_durable() {
     assert_exists(&copy, false);
     let old = block_on(second.submit(&second.context, &record.request)).unwrap();
     assert!(old.terminal() && old.logs_expired);
+    assert_eq!(old.timings, persisted.timings);
+    assert_eq!(old.updated, persisted.updated);
     second.cleanup(&background(), future).outcome().unwrap();
 }
 
