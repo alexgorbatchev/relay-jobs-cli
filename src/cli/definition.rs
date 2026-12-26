@@ -400,11 +400,15 @@ fn catalog() -> TechCatalog {
         env: env(entries),
         ..TechInfo::default()
     };
-    const SESSION: [(&str, &str); 7] = [
+    const SESSION: [(&str, &str); 8] = [
         ("CLAUDECODE", "Set by Claude Code; labels the job"),
         ("CLAUDE_CODE_SESSION_ID", "Session in the job's label"),
         ("CODEX_SESSION_ID", "Codex session in the job's label"),
         ("CODEX_THREAD_ID", "Used without CODEX_SESSION_ID"),
+        (
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "Antigravity session in the job's label",
+        ),
         ("AI_AGENT", "Name of any other agent in the label"),
         ("T3CODE_THREAD_ID", "T3 Code thread in the job's label"),
         ("RELAY_JOBS_ORIGIN", "The label; jobs get it, --env sets it"),

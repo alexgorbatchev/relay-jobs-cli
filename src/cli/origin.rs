@@ -13,6 +13,7 @@ pub(super) fn origin() -> Option<String> {
         "CODEX_THREAD_ID" => env::var("CODEX_THREAD_ID").ok(),
         "CLAUDECODE" => env::var("CLAUDECODE").ok(),
         "CLAUDE_CODE_SESSION_ID" => env::var("CLAUDE_CODE_SESSION_ID").ok(),
+        "ANTIGRAVITY_CONVERSATION_ID" => env::var("ANTIGRAVITY_CONVERSATION_ID").ok(),
         "AI_AGENT" => env::var("AI_AGENT").ok(),
         "T3CODE_THREAD_ID" => env::var("T3CODE_THREAD_ID").ok(),
         _ => env::var(ORIGIN).ok(),
@@ -26,6 +27,8 @@ fn describe(variable: impl Fn(&str) -> Option<String>) -> Option<String> {
             (Some("codex".to_owned()), Some(session))
         } else if value("CLAUDECODE").is_some() {
             (Some("claude".to_owned()), value("CLAUDE_CODE_SESSION_ID"))
+        } else if let Some(session) = value("ANTIGRAVITY_CONVERSATION_ID") {
+            (Some("antigravity".to_owned()), Some(session))
         } else {
             (value("AI_AGENT"), None)
         };
@@ -82,6 +85,10 @@ mod tests {
             (
                 &[("CODEX_THREAD_ID", "c-1"), ("CLAUDECODE", "1")],
                 Some("agent=codex;session=c-1"),
+            ),
+            (
+                &[("ANTIGRAVITY_CONVERSATION_ID", "a-1")],
+                Some("agent=antigravity;session=a-1"),
             ),
             (&[("AI_AGENT", "amp")], Some("agent=amp")),
             (&[("T3CODE_THREAD_ID", "t-1")], Some("thread=t-1")),
