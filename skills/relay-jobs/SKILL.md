@@ -4,7 +4,7 @@ description: Use when submitting remote commands, configuring workers, retrievin
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-22 22:15
-  last_modified: 2026-12-25 10:39
+  last_modified: 2026-12-26 09:20
   status: current
 ---
 
@@ -21,7 +21,9 @@ Run batch commands in persistent Linux or macOS worker workspaces through a coor
 
 CLI flags override TOML. Relative `[paths]` values resolve beside the config file with leading `~` expansion; CLI paths resolve from the caller's directory. Coordinator and worker use separate state/cache directories (`relay-jobs` vs `relay-jobs-worker`) and sockets; keep different instances on different paths. Socket paths must fit the OS limit. Run the same protocol version on coordinator and workers.
 
-Environment (empty XDG values count as unset; job commands never forward the client's environment, use `--env`): `AGENT` (`1`, `true`, `yes`, case-insensitive: agent mode), `COLUMNS` (human help width, else terminal or 80), `PWD` (working directory for relative paths), `HOME` (XDG fallbacks and `~`), `XDG_CONFIG_HOME` (config; `service install` writes units to its `systemd/user`), `XDG_STATE_HOME` (state and default socket), `XDG_CACHE_HOME` (serve/install cache), `XDG_DATA_HOME` (`relay-jobs/bin`: managed rsync prepended to PATH by serve commands, and the `service install` binary location), `PATH` (serve commands find `ssh`, rsync, native manager tools and `--requires` executables; jobs receive it; `service install` finds `systemctl` and captures it), `XDG_RUNTIME_DIR` and then `TMPDIR` (`coordinator serve` SSH connection sockets; `/tmp` when both unset).
+Environment (empty XDG values count as unset; job commands never forward the client's environment, use `--env`; the one addition is `RELAY_JOBS_ORIGIN`, below): `AGENT` (`1`, `true`, `yes`, case-insensitive: agent mode), `COLUMNS` (human help width, else terminal or 80), `PWD` (working directory for relative paths), `HOME` (XDG fallbacks and `~`), `XDG_CONFIG_HOME` (config; `service install` writes units to its `systemd/user`), `XDG_STATE_HOME` (state and default socket), `XDG_CACHE_HOME` (serve/install cache), `XDG_DATA_HOME` (`relay-jobs/bin`: managed rsync prepended to PATH by serve commands, and the `service install` binary location), `PATH` (serve commands find `ssh`, rsync, native manager tools and `--requires` executables; jobs receive it; `service install` finds `systemctl` and captures it), `XDG_RUNTIME_DIR` and then `TMPDIR` (`coordinator serve` SSH connection sockets; `/tmp` when both unset).
+
+`job exec` and `job run` label a job with the agent session that submits it. The job gets `RELAY_JOBS_ORIGIN` as `agent=<name>;session=<id>;thread=<id>`, with unknown parts left out, and without the variable when nothing is known. The parts come from `CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, `CODEX_SESSION_ID`, `CODEX_THREAD_ID`, `AI_AGENT` and `T3CODE_THREAD_ID`; a job that submits another passes its own label on. `--env RELAY_JOBS_ORIGIN=<label>` replaces it.
 
 ## `relay-jobs coordinator serve`
 

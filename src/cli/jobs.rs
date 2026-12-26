@@ -1,6 +1,6 @@
 //! Commands that submit, follow and inspect jobs.
 
-use super::{Session, args::Parsed, output};
+use super::{Session, args::Parsed, origin::origin, output};
 use crate::{
     context::Context,
     error::{Error, Kind, Result},
@@ -8,8 +8,8 @@ use crate::{
         config::Project,
         logs::STREAMS,
         model::{
-            CANCEL_TIMEOUT, CANCELED_EXIT, CONNECT_TIMEOUT, POLL_INTERVAL, Record, Request, Spec,
-            Summary, WorkerReceipt, new_id,
+            CANCEL_TIMEOUT, CANCELED_EXIT, CONNECT_TIMEOUT, ORIGIN, POLL_INTERVAL, Record, Request,
+            Spec, Summary, WorkerReceipt, new_id,
         },
         rpc::{LOG_CHUNK, Rpc},
     },
@@ -75,6 +75,11 @@ fn request(parsed: &Parsed, named: bool) -> Result<Request> {
             .filter(|(key, _)| !key.is_empty())
             .ok_or_else(|| Error::new("env must be KEY=VALUE"))?;
         spec.env.insert(key.to_owned(), value.to_owned());
+    }
+    if !spec.env.contains_key(ORIGIN)
+        && let Some(origin) = origin()
+    {
+        spec.env.insert(ORIGIN.to_owned(), origin);
     }
     let id = parsed
         .string("id")

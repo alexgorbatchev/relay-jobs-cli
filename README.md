@@ -264,7 +264,7 @@ Environment variables:
 | `PATH` | Tools and commands for serve commands and execution units; captured by `service install` |
 | `XDG_RUNTIME_DIR`, `TMPDIR` | Coordinator SSH connection sockets, falling back to `TMPDIR`, then `/tmp` |
 
-Help lists each command's variables. Jobs never inherit the client's environment; pass `--env`.
+Help lists each command's variables. Jobs never inherit the client's environment; pass `--env`. The one addition is `RELAY_JOBS_ORIGIN`, which names the coding-agent session that submitted the job, such as `agent=claude;session=<id>;thread=<id>`, so tools on a worker can tell whose work it is.
 
 CLI flags override TOML, and help names the TOML key that supplies each default. Missing default configuration is optional for commands that do not need a worker list; an explicitly selected missing file fails. Unknown TOML keys fail. Relative TOML paths resolve from the configuration file and expand a leading `~`; CLI paths resolve from the caller's directory.
 

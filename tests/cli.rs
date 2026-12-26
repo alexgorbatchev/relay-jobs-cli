@@ -98,6 +98,41 @@ impl Cluster {
 }
 
 #[test]
+fn jobs_know_which_agent_session_submitted_them() {
+    if !native_manager() {
+        return;
+    }
+    let cluster = Cluster::new(1);
+    let socket = cluster.api.socket_text();
+    let id = new_id();
+    let submit = |session: &str| {
+        let args = [
+            "job",
+            "exec",
+            "--source",
+            cluster.source(),
+            "--id",
+            &id,
+            "--quiet",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s %s' \"$RELAY_JOBS_ORIGIN\" \"$CLAUDECODE\"",
+        ];
+        cluster
+            .cli
+            .command(&cluster.args(&socket, &args))
+            .env("CLAUDECODE", "1")
+            .env("CLAUDE_CODE_SESSION_ID", session)
+            .output()
+            .unwrap()
+    };
+    assert_run(&submit("first"), 0, "agent=claude;session=first ", "");
+    // Another session that repeats the submission gets the same job.
+    assert_run(&submit("second"), 0, "agent=claude;session=first ", "");
+}
+
+#[test]
 fn jobs_run_with_exact_output_and_status() {
     if !native_manager() {
         return;

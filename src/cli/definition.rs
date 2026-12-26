@@ -400,6 +400,15 @@ fn catalog() -> TechCatalog {
         env: env(entries),
         ..TechInfo::default()
     };
+    const SESSION: [(&str, &str); 7] = [
+        ("CLAUDECODE", "Set by Claude Code; labels the job"),
+        ("CLAUDE_CODE_SESSION_ID", "Session in the job's label"),
+        ("CODEX_SESSION_ID", "Codex session in the job's label"),
+        ("CODEX_THREAD_ID", "Used without CODEX_SESSION_ID"),
+        ("AI_AGENT", "Name of any other agent in the label"),
+        ("T3CODE_THREAD_ID", "T3 Code thread in the job's label"),
+        ("RELAY_JOBS_ORIGIN", "The label; jobs get it, --env sets it"),
+    ];
     TechCatalog::from([
         (
             NAME.to_owned(),
@@ -423,9 +432,10 @@ fn catalog() -> TechCatalog {
                     name: "<command...>".into(),
                     description: "Executable and literal arguments after --".into(),
                 }],
-                ..TechInfo::default()
+                ..variables(&SESSION)
             },
         ),
+        (format!("{NAME} job run"), variables(&SESSION)),
         (
             format!("{NAME} coordinator serve"),
             variables(&[

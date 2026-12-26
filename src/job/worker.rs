@@ -199,7 +199,7 @@ impl Worker {
     }
 
     fn renew(&self, existing: &Record, request: &Request) -> Result<Record> {
-        if existing.request != *request {
+        if !existing.request.same_work(request) {
             return Err(Error::new("job ID already belongs to another request"));
         }
         let _lock = self.store.record_lock(&request.id)?;

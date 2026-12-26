@@ -57,7 +57,7 @@ The CLI is the primary deliverable, so `run` and `run-ai` invoke it.
 - Probe worker availability concurrently within the positive `--worker-timeout` budget (default 1s, TOML `[coordinator] worker_timeout`), including connection-lock wait, SSH setup and health response. Listing preserves configuration order and returns per-worker errors; its client deadline must outlast the probe budget. Persist explicit timeout installation overrides and reread TOML on restart.
 - Sample host CPU use every second and compute usage over a rolling 15-second window. Include the optional reading in scheduling probes and keep worker listings stable. Rank eligible free-slot workers by CPU band only when all candidates report a valid reading, then by workspace warmth, occupied slots, and name.
 - Persist assignment before submission. Reconcile ambiguous replies on the same worker and ID; never replay elsewhere or fall back after start submission.
-- Request equality is exhaustive. Absent and empty collections are equal.
+- Request equality is exhaustive, apart from `RELAY_JOBS_ORIGIN`: another session may repeat a submission. Absent and empty collections are equal.
 - Reservations cover sync and execution; a native lock also covers rsync receivers. Preserve excluded dependency directories during checksum synchronization.
 - Upgrade the client, coordinator, worker, and supervisor together when their protocol changes. Keep existing receipts readable without migration. Timestamps keep nanoseconds and the zero time `0001-01-01T00:00:00Z`.
 - Keep file writes atomic and durable, original stdout/stderr bytes separate, collection batches bounded, and workspace release after process cleanup.
@@ -66,7 +66,7 @@ The CLI is the primary deliverable, so `run` and `run-ai` invoke it.
 - Declare external executables and minimum versions in `src/deps.rs` with cli-deps, and use cli-deps for agent-mode detection. Serve commands call `deps::ensure` and pass the resulting search path to every process they start; the process environment itself is never changed. Workers record the verified absolute rsync in each reservation; the SSH sync receiver runs that path and never searches sshd's command PATH.
 - Parse only direct job properties in native launchctl status dumps. Nested coalition/environment dictionaries reuse `state` and exit-status keys; their values must never override the job. Preserve annotated sysexits values such as `78: EX_CONFIG` as the numeric command status.
 - Retention preserves receipts, execution markers and lock files indefinitely. Workers retain logs and captured artifacts until durable collection is acknowledged. Capture declared regular files under the workspace lock, and verify them on collection and download. Mark job output expired before deleting streams or artifact data; never delete active/locked workspaces or a local source checkout.
-- Commands are trusted user workloads, without a sandbox, TTY, interactive stdin, or implicit environment forwarding. Source reads are not snapshots.
+- Commands are trusted user workloads, without a sandbox, TTY, interactive stdin, or implicit environment forwarding. `RELAY_JOBS_ORIGIN` is the only variable added; it holds agent and session names, never other values. Source reads are not snapshots.
 
 ## CLI and documentation
 

@@ -707,7 +707,7 @@ fn accept(store: &Store, request: Request) -> Result<Record> {
         return Err(Error::api(400, "source must be an accessible directory"));
     }
     match store.get(&request.id) {
-        Ok(existing) if existing.request == request => return Ok(existing),
+        Ok(existing) if existing.request.same_work(&request) => return Ok(existing),
         Ok(_) => return Err(Error::api(409, "ID already used for another request")),
         Err(error) if !error.is(Kind::NotFound) => return Err(error),
         Err(_) => {}

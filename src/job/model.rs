@@ -159,8 +159,11 @@ fn list_or_null<S: Serializer>(list: &[String], serializer: S) -> Result<S::Ok, 
     }
 }
 
+/// The environment variable that tells a job which agent session submitted it.
+pub const ORIGIN: &str = "RELAY_JOBS_ORIGIN";
+
 /// What a caller asked to run. Two submissions with one ID must be equal in
-/// every field.
+/// every field, apart from who submits them.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Request {
@@ -181,6 +184,16 @@ impl Shaped for Request {
 }
 
 impl Request {
+    /// Whether both ask for the same work. Another session may repeat a submission.
+    pub fn same_work(&self, other: &Self) -> bool {
+        let anonymous = |request: &Self| {
+            let mut request = request.clone();
+            request.spec.env.remove(ORIGIN);
+            request
+        };
+        anonymous(self) == anonymous(other)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !valid_id(&self.id) {
             return Err(Error::new("invalid job ID"));
@@ -688,6 +701,13 @@ mod tests {
         assert_eq!(base, round_trip);
         same.spec.env.insert("CHANGED".into(), "value".into());
         assert_ne!(base, same);
+        assert!(!base.same_work(&same));
+        let mut elsewhere = base.clone();
+        elsewhere
+            .spec
+            .env
+            .insert(ORIGIN.into(), "agent=codex".into());
+        assert!(base.same_work(&elsewhere));
         let mut record = Record {
             request: base,
             ..Record::default()
