@@ -29,7 +29,7 @@ use futures_util::future::join_all;
 use hyper::Method;
 use std::{
     cmp::Reverse,
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
@@ -61,9 +61,33 @@ fn submission(record: &Record) -> (Reverse<Timestamp>, String) {
     (Reverse(record.created), record.id().to_owned())
 }
 
-/// Workers proven to match a job's platform and required tools.
+/// Workers proven to match a job's platform and required tools, and since when
+/// each has not answered.
 #[derive(Default)]
-pub struct Seen(HashSet<String>);
+pub struct Seen(HashMap<String, Option<Instant>>);
+
+impl Seen {
+    fn answered(&mut self, name: &str) {
+        self.0.insert(name.to_owned(), None);
+    }
+
+    /// Whether a job should wait for a worker that did not answer. A restart takes
+    /// about a second; a host that is gone should not hold its jobs for long.
+    fn waits(&mut self, worker: &Transport, spec: &Spec, now: Instant) -> bool {
+        let Some(lost) = self.0.get_mut(&worker.config.name) else {
+            return false;
+        };
+        let since = *lost.get_or_insert(now);
+        // Managed Docker has no other place to run, however long it takes.
+        spec.docker_image.is_some()
+            || (spec.unavailable != "local" && now.duration_since(since) < worker.grace())
+    }
+
+    /// Whether a matching worker did not answer the last request.
+    pub fn awaits_worker(&self) -> bool {
+        self.0.values().any(Option::is_some)
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -304,7 +328,7 @@ impl Coordinator {
         }
         let known: &Seen = seen;
         let probes: Vec<Result<Option<Health>>> = join_all(eligible.iter().map(async |worker| {
-            if known.0.contains(&worker.config.name) && !worker.may_probe(record.id()) {
+            if known.0.contains_key(&worker.config.name) && !worker.may_probe(record.id()) {
                 return Ok(None);
             }
             worker.health(context, &record.request).await.map(Some)
@@ -318,15 +342,21 @@ impl Coordinator {
             let name = &transport.config.name;
             match probe {
                 // It was full a moment ago, or nothing could be asked.
-                Ok(None) => busy = true,
+                Ok(None) => {
+                    seen.answered(name);
+                    busy = true;
+                }
                 Err(_) if context.error().is_some() => transport.leave_queue(record.id()),
                 Err(error) => {
                     if error.api_status().is_some() {
                         transport.leave_queue(record.id());
                         misconfigured.push(error.message().to_owned());
-                    } else if spec.docker_image.is_some() && seen.0.contains(name) {
-                        // A worker can restart while both slots remain owned.
-                        // Keep waiting for a worker that already matched this job.
+                    } else if seen.waits(transport, spec, Instant::now()) {
+                        // A worker can restart while its slots remain owned. Each
+                        // waiting job then finds out by itself when it is back.
+                        if spec.docker_image.is_none() {
+                            transport.forget_occupancy();
+                        }
                         busy = true;
                     } else {
                         transport.forget_occupancy();
@@ -348,7 +378,7 @@ impl Coordinator {
                         ));
                         continue;
                     }
-                    seen.0.insert(name.clone());
+                    seen.answered(name);
                     let full = health.busy >= health.slots;
                     transport.note_occupancy(record.id(), full);
                     if full || !transport.has_turn(record.id()) {
@@ -418,8 +448,8 @@ impl Coordinator {
                     // A reservation cannot execute; another reachable worker may
                     // accept it safely.
                     None => {
-                        busy |=
-                            record.request.spec.docker_image.is_some() || error.is(Kind::Exhausted);
+                        let waits = seen.waits(transport, &record.request.spec, Instant::now());
+                        busy |= waits || error.is(Kind::Exhausted);
                         continue;
                     }
                 },
@@ -848,6 +878,7 @@ pub fn serve(context: &Context, socket: &Path, coordinator: &Arc<Coordinator>) -
 mod tests {
     use super::*;
     use crate::context::block_on;
+    use std::time::Duration;
 
     fn coordinator(dir: &Path) -> Arc<Coordinator> {
         let paths = Paths {
@@ -861,6 +892,33 @@ mod tests {
             Retention::default(),
             OsString::new(),
         ))
+    }
+
+    #[test]
+    fn jobs_wait_for_a_lost_worker_for_a_limited_time() {
+        let began = Instant::now();
+        let at = |seconds| began + Duration::from_secs(seconds);
+        let strict = Spec::default();
+        let docker = Spec {
+            docker_image: Some("image".into()),
+            ..Spec::default()
+        };
+        let config = WorkerConfig {
+            name: "worker".into(),
+            ..WorkerConfig::default()
+        };
+        let worker = Transport::new(config, Some(Duration::from_secs(6)), OsString::new());
+        let mut seen = Seen::default();
+        assert!(!seen.waits(&worker, &strict, began) && !seen.awaits_worker());
+        seen.answered("worker");
+        assert!(seen.waits(&worker, &strict, began));
+        assert!(seen.waits(&worker, &strict, at(59)));
+        assert!(!seen.waits(&worker, &strict, at(60)));
+        assert!(seen.waits(&worker, &docker, at(3600)));
+        // An answer starts the time over.
+        seen.answered("worker");
+        assert!(!seen.awaits_worker());
+        assert!(seen.waits(&worker, &strict, at(3600)));
     }
 
     #[test]

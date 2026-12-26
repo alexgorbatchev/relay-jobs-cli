@@ -1199,6 +1199,57 @@ fn waiting_jobs_share_the_answer_of_a_full_worker() {
 }
 
 #[test]
+fn a_waiting_job_outlasts_a_worker_restart() {
+    const FULL: usize = 0;
+    const GONE: usize = 1;
+    const DROPS_RESERVATIONS: usize = 2;
+    let mode = Arc::new(AtomicUsize::new(FULL));
+    let endpoint = Endpoint::new({
+        let mode = mode.clone();
+        Arc::new(move |request| match mode.load(Ordering::SeqCst) {
+            FULL => one_slot(true),
+            DROPS_RESERVATIONS if request.path == "/health" => one_slot(false),
+            _ => hang_up(),
+        })
+    });
+    let dir = scratch();
+    let coordinator = coordinator(
+        &dir.path().join("state"),
+        vec![worker_config("worker", &endpoint.socket_text(), &[])],
+    );
+    let source = Source::new();
+    let mut record = Record {
+        request: source.request(&["true"]),
+        ..Record::default()
+    };
+    let mut seen = Seen::default();
+    for state in [FULL, GONE, GONE, FULL, DROPS_RESERVATIONS, GONE] {
+        mode.store(state, Ordering::SeqCst);
+        // Past the interval in which a full worker is not asked again.
+        std::thread::sleep(Duration::from_millis(30));
+        block_on(coordinator.assign(&background(), &mut record, &mut seen)).unwrap();
+        assert_eq!(
+            seen.awaits_worker(),
+            matches!(state, GONE | DROPS_RESERVATIONS)
+        );
+        assert!(record.worker.is_empty());
+    }
+    // A job that may run locally does so, and one that never reached the worker
+    // cannot tell a restart from a worker that is not there.
+    let mut fallback = record.clone();
+    fallback.request.spec.unavailable = "local".into();
+    let (candidates, busy) =
+        block_on(coordinator.candidates(&background(), &fallback, &mut seen)).unwrap();
+    assert!(candidates.is_empty() && !busy);
+    let error =
+        block_on(coordinator.assign(&background(), &mut record, &mut Seen::default())).unwrap_err();
+    assert_eq!(
+        error.message(),
+        "no reachable worker; local fallback is disabled"
+    );
+}
+
+#[test]
 fn a_new_job_cannot_take_the_slot_an_older_job_is_waiting_for() {
     let worker_full = Arc::new(AtomicBool::new(true));
     let first = Endpoint::new({
@@ -1470,7 +1521,7 @@ impl Hung {
 
 #[test]
 fn jobs_waiting_for_a_worker_that_hangs_give_up_together() {
-    let waiting = Hung::new(20, "500ms");
+    let waiting = Hung::new(40, "250ms");
     let began = Instant::now();
     for id in &waiting.ids {
         wait(|| waiting.coordinator.store.get(id), &["failed"]);

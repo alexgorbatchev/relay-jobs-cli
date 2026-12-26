@@ -113,6 +113,11 @@ impl Transport {
         }
     }
 
+    /// How long a job that already matched this worker waits for it to answer again.
+    pub(super) fn grace(&self) -> Duration {
+        self.timeout * 10
+    }
+
     fn occupancy(&self) -> MutexGuard<'_, Occupancy> {
         self.occupancy
             .lock()

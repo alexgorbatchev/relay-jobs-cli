@@ -1132,6 +1132,15 @@ fn limited(cli: &Cli, setup: &str, args: &[&str]) -> std::process::Command {
 /// A worker without a free slot that closes every connection, so each probe
 /// needs a new descriptor.
 fn full_worker(socket: &Path) {
+    answering_worker(
+        socket,
+        "200 OK",
+        r#"{"protocol":3,"busy":1,"slots":1,"warm":false}"#,
+    );
+}
+
+/// Gives every request the same answer.
+fn answering_worker(socket: &Path, status: &'static str, body: &'static str) {
     use std::io::{Read, Write};
     let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
     std::thread::spawn(move || {
@@ -1140,10 +1149,9 @@ fn full_worker(socket: &Path) {
             std::thread::spawn(move || {
                 // A probe that ended early needs no answer.
                 let _ = stream.read(&mut [0; 4096]);
-                let body = r#"{"protocol":3,"busy":1,"slots":1,"warm":false}"#;
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
                 );
             });
@@ -1335,8 +1343,16 @@ fn waiting_jobs_cost_no_threads_and_survive_descriptor_shortage() {
             .count()
     };
     assert_eq!(queued(), ids.len());
-    // Every monitor is still there: each notices that the worker is gone.
+    // A worker that is away for a moment fails none of them.
     fs::remove_file(&worker).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(queued(), ids.len());
+    // Every monitor is still there: each notices that the worker refuses it.
+    answering_worker(
+        &worker,
+        "422 Unprocessable Entity",
+        r#"{"error":"refused"}"#,
+    );
     wait_for("every job to notice", || queued() == 0);
     assert!(service.stop().status.success());
 }

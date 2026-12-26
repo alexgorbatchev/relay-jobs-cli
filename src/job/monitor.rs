@@ -18,7 +18,8 @@ use crate::{
 };
 use std::{sync::Arc, time::Duration};
 
-/// How long a monitor waits before repeating a step that failed.
+/// How long a monitor waits before repeating a step that failed, or asking a
+/// worker that did not answer.
 const RETRY_DELAY: Duration = Duration::from_millis(500);
 
 impl Coordinator {
@@ -39,7 +40,11 @@ impl Coordinator {
                 Ok(true) => break,
                 Ok(false) => {
                     reported = false;
-                    POLL_INTERVAL
+                    if record.state == QUEUED && seen.awaits_worker() {
+                        RETRY_DELAY
+                    } else {
+                        POLL_INTERVAL
+                    }
                 }
                 Err(error) => {
                     if !reported {

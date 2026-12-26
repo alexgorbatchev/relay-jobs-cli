@@ -4,7 +4,7 @@ description: Use when submitting remote commands, configuring workers, retrievin
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-22 22:15
-  last_modified: 2026-12-26 09:20
+  last_modified: 2026-12-26 11:10
   status: current
 ---
 
@@ -83,7 +83,7 @@ Probe every configured worker concurrently and print, in configuration order, Wo
 
 ## `relay-jobs job exec -- <command...>`
 
-Submit literal arguments after `--`. The client generates the ID first and prints `job: <id>` to stderr; keep it, since a lost reply is recovered by ID, never by resubmitting elsewhere. An unreachable coordinator socket means the job was not submitted. Strict mode fails when all eligible workers are unreachable; a nonzero command exit never triggers fallback.
+Submit literal arguments after `--`. The client generates the ID first and prints `job: <id>` to stderr; keep it, since a lost reply is recovered by ID, never by resubmitting elsewhere. An unreachable coordinator socket means the job was not submitted. Strict mode fails when all eligible workers are unreachable, after waiting up to ten times `worker_timeout` for a matching worker that answered this job before (such as one that restarts); a nonzero command exit never triggers fallback.
 
 | Flag | Type | Default | Purpose |
 | --- | --- | --- | --- |
