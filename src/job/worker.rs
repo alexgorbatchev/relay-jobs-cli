@@ -280,6 +280,9 @@ impl Worker {
         let _lock = self.store.record_lock(id)?;
         let mut record = self.store.get(id)?;
         if record.terminal() {
+            // The job ended after the first read. Callers stop asking once they
+            // see this receipt, so its unit is released now.
+            backend::finish_execution(context, &self.store, id)?;
             return Ok(record);
         }
         // Start holds this lock from recording the state until its unit exists,
@@ -311,6 +314,9 @@ impl Worker {
             };
         }
         self.store.put(&record)?;
+        // An exited supervisor can stay loaded, and nothing asks about a
+        // finished job again.
+        backend::finish_execution(context, &self.store, id)?;
         Ok(record)
     }
 

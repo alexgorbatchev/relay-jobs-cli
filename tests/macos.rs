@@ -129,6 +129,36 @@ fn stopping_waits_for_the_supervisor() {
 }
 
 #[test]
+fn a_job_finishing_during_a_status_query_is_unloaded() {
+    assert!(native_manager(), "the launchd user domain is required");
+    let worker = test_worker(1);
+    let source = Source::new();
+    let request = source.request(&["/usr/bin/true"]);
+    start(&worker, &request);
+    let loaded = || launchd::inspect(&background(), &unit(&request.id)).unwrap();
+    wait_for("the supervisor to exit", || {
+        let state = loaded();
+        !state.active && state.exit_code.is_some()
+    });
+    // Make the query start on a running receipt and find the final one under the
+    // receipt lock, as when the job completes between its two reads.
+    let done = worker.store.get(&request.id).unwrap();
+    assert!(done.terminal(), "{}", done.state);
+    let mut running = done.clone();
+    running.state = "running".into();
+    worker.store.put(&running).unwrap();
+    let lock = worker.store.record_lock(&request.id).unwrap();
+    std::thread::scope(|scope| {
+        let query = scope.spawn(|| worker.status(&background(), &request.id));
+        std::thread::sleep(Duration::from_millis(500));
+        worker.store.put(&done).unwrap();
+        drop(lock);
+        assert_eq!(query.join().unwrap().unwrap().state, "succeeded");
+    });
+    assert!(!loaded().exists, "the supervisor is still loaded");
+}
+
+#[test]
 fn completed_jobs_report_their_state() {
     let dir = scratch();
     let context = background().timeout(PATIENCE);
