@@ -19,7 +19,7 @@ use hyper::Method;
 use rustix::io::FdFlags;
 use serde::Serialize;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     ffi::{OsStr, OsString},
     fs::File,
     os::{fd::AsFd, unix::process::CommandExt},
@@ -45,10 +45,44 @@ pub struct Transport {
 /// What waiting jobs last learned about a worker's slots.
 #[derive(Default)]
 struct Occupancy {
-    /// Jobs waiting to use this worker since its slots filled.
-    waiting: VecDeque<String>,
+    /// Jobs waiting to use this worker since its slots filled, priority jobs
+    /// first and each kind in its order of arrival.
+    waiting: VecDeque<Waiter>,
+    /// When this worker began to refuse each waiting priority job.
+    refused: HashMap<String, Instant>,
     /// Set while the worker's latest answer was that it is full.
     full_until: Option<Instant>,
+}
+
+/// How long a refused priority job stays at the head of the line. A worker shows
+/// a free slot shortly before it unlocks the finished job's workspace.
+const REFUSAL_GRACE: Duration = Duration::from_secs(1);
+/// How long it then leaves the free slot to the jobs behind it, which could not
+/// try otherwise. Another job may use its workspace for hours.
+const REFUSAL_PAUSE: Duration = Duration::from_secs(1);
+
+struct Waiter {
+    id: String,
+    priority: bool,
+}
+
+impl Occupancy {
+    fn is_first(&self, id: &str) -> bool {
+        self.waiting.front().is_some_and(|first| first.id == id)
+    }
+
+    fn join(&mut self, id: &str, priority: bool) {
+        if self.waiting.iter().any(|waiter| waiter.id == id) {
+            return;
+        }
+        let place = if priority {
+            self.waiting.partition_point(|waiter| waiter.priority)
+        } else {
+            self.waiting.len()
+        };
+        let id = id.to_owned();
+        self.waiting.insert(place, Waiter { id, priority });
+    }
 }
 
 /// How long a stopped tunnel may take to exit and close its diagnostics. A
@@ -126,13 +160,22 @@ impl Transport {
 
     /// Checks the waiting order before probing. Other workers have their own
     /// queue and can still accept a job that waits for this one.
-    pub(super) fn may_probe(&self, id: &str) -> bool {
+    pub(super) fn may_probe(&self, id: &str, priority: bool) -> bool {
         let mut occupancy = self.occupancy();
-        if occupancy.waiting.front().is_some_and(|first| first != id) {
-            if !occupancy.waiting.iter().any(|job| job == id) {
-                occupancy.waiting.push_back(id.to_owned());
+        if let Some(since) = occupancy.refused.get(id) {
+            let elapsed = since.elapsed();
+            if elapsed >= REFUSAL_GRACE + REFUSAL_PAUSE {
+                occupancy.refused.remove(id);
+            } else if elapsed >= REFUSAL_GRACE {
+                occupancy.waiting.retain(|waiter| waiter.id != id);
+                return false;
             }
-            return false;
+        }
+        if !occupancy.waiting.is_empty() {
+            occupancy.join(id, priority);
+            if !occupancy.is_first(id) {
+                return false;
+            }
         }
         !occupancy
             .full_until
@@ -141,28 +184,43 @@ impl Transport {
 
     /// Records usable health results, keeping the head's turn through the
     /// reservation so a second monitor cannot take the newly available slot.
-    pub(super) fn note_occupancy(&self, id: &str, full: bool) {
+    pub(super) fn note_occupancy(&self, id: &str, priority: bool, full: bool) {
         let mut occupancy = self.occupancy();
-        if (full || !occupancy.waiting.is_empty()) && !occupancy.waiting.iter().any(|job| job == id)
-        {
-            occupancy.waiting.push_back(id.to_owned());
+        if full || !occupancy.waiting.is_empty() {
+            occupancy.join(id, priority);
         }
         occupancy.full_until = full.then(|| Instant::now() + POLL_INTERVAL);
     }
 
     pub(super) fn has_turn(&self, id: &str) -> bool {
-        self.occupancy()
-            .waiting
-            .front()
-            .is_none_or(|first| first == id)
+        let occupancy = self.occupancy();
+        occupancy.waiting.is_empty() || occupancy.is_first(id)
     }
 
     pub(super) fn leave_queue(&self, id: &str) {
         let mut occupancy = self.occupancy();
-        occupancy.waiting.retain(|job| job != id);
+        occupancy.waiting.retain(|waiter| waiter.id != id);
         if occupancy.waiting.is_empty() {
             occupancy.full_until = None;
         }
+    }
+
+    /// Keeps a priority job in line although the worker refused it, for a while.
+    pub(super) fn note_refusal(&self, id: &str) {
+        let mut occupancy = self.occupancy();
+        let since = *occupancy
+            .refused
+            .entry(id.to_owned())
+            .or_insert_with(Instant::now);
+        if since.elapsed() < REFUSAL_GRACE {
+            occupancy.join(id, true);
+        }
+    }
+
+    /// Forgets a job that no longer waits for any worker.
+    pub(super) fn forget(&self, id: &str) {
+        self.leave_queue(id);
+        self.occupancy().refused.remove(id);
     }
 
     /// An unreachable worker no longer has known capacity. Let each waiter

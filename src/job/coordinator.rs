@@ -46,6 +46,8 @@ pub struct Coordinator {
     pub workers: Vec<Transport>,
     pub local: Arc<Worker>,
     pub retention: Retention,
+    /// Directories whose jobs go ahead of other waiting jobs.
+    priority_sources: Vec<PathBuf>,
     pub(super) dispatch: Dispatch,
     state: Mutex<State>,
     idle: Condvar,
@@ -187,6 +189,12 @@ impl Coordinator {
                 .collect(),
             local: Arc::new(local),
             retention,
+            priority_sources: config
+                .coordinator
+                .priority_sources
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
             dispatch: Dispatch::default(),
             state: Mutex::default(),
             idle: Condvar::new(),
@@ -310,6 +318,14 @@ impl Coordinator {
         Ok(record)
     }
 
+    /// Whether a job goes ahead of ordinary ones that wait for the same worker.
+    fn has_priority(&self, record: &Record) -> bool {
+        let source = Path::new(&record.request.source);
+        self.priority_sources
+            .iter()
+            .any(|directory| source.starts_with(directory))
+    }
+
     /// Eligible workers with a free slot, best first, and whether any eligible
     /// worker is busy.
     pub async fn candidates(
@@ -327,8 +343,10 @@ impl Coordinator {
             return Err(Error::new("no workers match this job"));
         }
         let known: &Seen = seen;
+        let priority = self.has_priority(record);
         let probes: Vec<Result<Option<Health>>> = join_all(eligible.iter().map(async |worker| {
-            if known.0.contains_key(&worker.config.name) && !worker.may_probe(record.id()) {
+            if known.0.contains_key(&worker.config.name) && !worker.may_probe(record.id(), priority)
+            {
                 return Ok(None);
             }
             worker.health(context, &record.request).await.map(Some)
@@ -380,7 +398,7 @@ impl Coordinator {
                     }
                     seen.answered(name);
                     let full = health.busy >= health.slots;
-                    transport.note_occupancy(record.id(), full);
+                    transport.note_occupancy(record.id(), priority, full);
                     if full || !transport.has_turn(record.id()) {
                         busy = true;
                     } else {
@@ -441,6 +459,9 @@ impl Coordinator {
                 Ok(prepared) => prepared,
                 Err(error) => match error.api_status() {
                     Some(409) => {
+                        if self.has_priority(record) {
+                            transport.note_refusal(record.id());
+                        }
                         busy = true;
                         continue;
                     }
@@ -519,7 +540,7 @@ impl Coordinator {
 
     fn leave_worker_queues(&self, id: &str) {
         for worker in &self.workers {
-            worker.leave_queue(id);
+            worker.forget(id);
         }
     }
 

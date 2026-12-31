@@ -8,6 +8,8 @@
 
 [coordinator]
 worker_timeout = "1s"
+# Optional: jobs from these directories, or below them, wait ahead of all others.
+# priority_sources = ["~/deploy"]
 
 [worker]
 slots = 2

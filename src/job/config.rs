@@ -46,6 +46,10 @@ pub struct WorkerSettings {
 pub struct CoordinatorSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_timeout: Option<String>,
+    /// Directories whose jobs go ahead of other waiting jobs, with everything
+    /// below them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub priority_sources: Vec<String>,
 }
 
 impl CoordinatorSettings {
@@ -141,7 +145,10 @@ impl Shaped for Config {
     const SHAPE: Shape = Shape::Object(&[
         (
             "coordinator",
-            Shape::Object(&[("worker_timeout", Shape::Leaf)]),
+            Shape::Object(&[
+                ("worker_timeout", Shape::Leaf),
+                ("priority_sources", Shape::List(&Shape::Leaf)),
+            ]),
         ),
         (
             "paths",
@@ -203,6 +210,11 @@ pub fn read_config(path: &Path) -> Result<Config> {
         ));
     }
     config.coordinator.timeout()?;
+    if config.coordinator.priority_sources.contains(&String::new()) {
+        return Err(Error::new(
+            "coordinator.priority_sources must be nonempty directory paths",
+        ));
+    }
     config.retention.resolve(Retention::default())?;
     let mut names = HashSet::new();
     for worker in &config.workers {
@@ -275,6 +287,8 @@ mod tests {
             "[coordinator]\nworker_timeout = \"0\"",
             "[coordinator]\nworker_timeout = \"-1s\"",
             "[coordinator]\nworker_timeout = \"bad\"",
+            "[coordinator]\npriority_sources = [\"\"]",
+            "[coordinator]\npriority_sources = \"/landing\"",
             "{\"workers\":[]}",
             "unknown = true",
             "[worker]\nslot = 2",

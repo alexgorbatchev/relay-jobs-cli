@@ -24,7 +24,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -1298,6 +1298,165 @@ fn a_new_job_cannot_take_the_slot_an_older_job_is_waiting_for() {
 }
 
 #[test]
+fn priority_jobs_take_the_slot_that_ordinary_jobs_wait_for() {
+    let full = Arc::new(AtomicBool::new(true));
+    let reserved = Arc::new(Mutex::new(Vec::new()));
+    let endpoint = Endpoint::new({
+        let (full, reserved) = (full.clone(), reserved.clone());
+        Arc::new(move |request| {
+            if request.path == "/health" {
+                return one_slot(full.load(Ordering::SeqCst));
+            }
+            let asked = request.decode::<Request>().unwrap();
+            reserved.lock().unwrap().push(asked.id);
+            Response::failure(400, "reserved")
+        })
+    });
+    let dir = scratch();
+    let landing = scratch();
+    let ordinary = Source::new();
+    let mut config = workers_config(vec![worker_config("worker", &endpoint.socket_text(), &[])]);
+    config.coordinator.priority_sources = vec![landing.path().display().to_string()];
+    let coordinator = coordinator_with(
+        &dir.path().join("state"),
+        &config,
+        BINARY,
+        Retention::default(),
+    );
+    // A source below a priority directory has priority; one that only starts
+    // with the same text has not.
+    let below = landing.path().join("checkout");
+    let beside = landing.path().with_extension("other");
+    fs::create_dir(&below).unwrap();
+    fs::create_dir(&beside).unwrap();
+    let submit = |source: Option<&Path>| {
+        let mut request = ordinary.request(&["true"]);
+        if let Some(source) = source {
+            request.source = source.display().to_string();
+        }
+        block_on(coordinator.submit(&coordinator.context, &request)).unwrap();
+        // Long enough to have asked the worker and joined its line.
+        std::thread::sleep(Duration::from_millis(150));
+        request.id
+    };
+    let first = submit(None);
+    let urgent = submit(Some(landing.path()));
+    let second = submit(Some(&beside));
+    let later_urgent = submit(Some(&below));
+    full.store(false, Ordering::SeqCst);
+    for id in [&first, &urgent, &second, &later_urgent] {
+        wait(|| coordinator.store.get(id), &["failed"]);
+    }
+    fs::remove_dir(&beside).unwrap();
+    assert_eq!(
+        *reserved.lock().unwrap(),
+        [urgent, later_urgent, first, second]
+    );
+}
+
+#[test]
+fn a_priority_job_whose_workspace_is_busy_lets_others_use_the_free_slot() {
+    let landing = Source::new();
+    let mut requests: Vec<_> = (0..4).map(|_| landing.request(&["true"])).collect();
+    let blocked = requests[0].source.clone();
+    let full = Arc::new(AtomicBool::new(true));
+    let endpoint = Endpoint::new({
+        let (full, blocked) = (full.clone(), blocked.clone());
+        Arc::new(move |request| {
+            if request.path == "/health" {
+                // A probe takes longer than a refused job waits to ask again.
+                std::thread::sleep(Duration::from_millis(60));
+                return one_slot(full.load(Ordering::SeqCst));
+            }
+            if request.decode::<Request>().unwrap().source == blocked {
+                return Response::failure(409, "workspace busy");
+            }
+            Response::failure(400, "reserved")
+        })
+    });
+    let dir = scratch();
+    let mut config = workers_config(vec![worker_config("worker", &endpoint.socket_text(), &[])]);
+    config.coordinator.priority_sources = vec![blocked];
+    let coordinator = coordinator_with(
+        &dir.path().join("state"),
+        &config,
+        BINARY,
+        Retention::default(),
+    );
+    let source = Source::new();
+    let ordinary = source.request(&["true"]);
+    requests.push(ordinary.clone());
+    for request in &requests {
+        block_on(coordinator.submit(&coordinator.context, request)).unwrap();
+    }
+    // Every job has asked the full worker once and joined its line.
+    std::thread::sleep(Duration::from_millis(500));
+    let freed = Instant::now();
+    full.store(false, Ordering::SeqCst);
+    let record = loop {
+        let record = coordinator.store.get(&ordinary.id).unwrap();
+        if record.terminal() {
+            break record;
+        }
+        assert!(freed.elapsed() < Duration::from_secs(5), "never tried");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(record.error.contains("reserved"), "{record:?}");
+    for request in &requests[..4] {
+        assert_eq!(coordinator.store.get(&request.id).unwrap().state, "queued");
+    }
+}
+
+#[test]
+fn a_priority_job_keeps_its_turn_while_a_finished_job_releases_the_workspace() {
+    let landing = Source::new();
+    let urgent = landing.request(&["true"]);
+    let full = Arc::new(AtomicBool::new(true));
+    let refusals = Arc::new(AtomicUsize::new(3));
+    let reserved = Arc::new(Mutex::new(Vec::new()));
+    let endpoint = Endpoint::new({
+        let (full, reserved, urgent) = (full.clone(), reserved.clone(), urgent.id.clone());
+        Arc::new(move |request| {
+            if request.path == "/health" {
+                return one_slot(full.load(Ordering::SeqCst));
+            }
+            let asked = request.decode::<Request>().unwrap().id;
+            if asked == urgent
+                && refusals
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok()
+            {
+                return Response::failure(409, "workspace executing");
+            }
+            reserved.lock().unwrap().push(asked);
+            Response::failure(400, "reserved")
+        })
+    });
+    let dir = scratch();
+    let mut config = workers_config(vec![worker_config("worker", &endpoint.socket_text(), &[])]);
+    config.coordinator.priority_sources = vec![urgent.source.clone()];
+    let coordinator = coordinator_with(
+        &dir.path().join("state"),
+        &config,
+        BINARY,
+        Retention::default(),
+    );
+    let source = Source::new();
+    let ordinary = source.request(&["true"]);
+    for request in [&ordinary, &urgent] {
+        block_on(coordinator.submit(&coordinator.context, request)).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    full.store(false, Ordering::SeqCst);
+    for id in [&urgent.id, &ordinary.id] {
+        wait(|| coordinator.store.get(id), &["failed"]);
+    }
+    assert_eq!(*reserved.lock().unwrap(), [urgent.id, ordinary.id]);
+}
+
+#[test]
 fn canceling_the_oldest_waiter_releases_its_worker_turn() {
     let probes = Arc::new(AtomicUsize::new(0));
     let full = Arc::new(AtomicBool::new(true));
@@ -1874,6 +2033,7 @@ fn candidates_rank_cpu_then_warmth_occupancy_and_name() {
             &Config {
                 coordinator: relay_jobs::job::config::CoordinatorSettings {
                     worker_timeout: Some("30s".into()),
+                    ..Default::default()
                 },
                 ..workers_config(
                     endpoints

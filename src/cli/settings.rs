@@ -62,6 +62,13 @@ impl Settings {
             return Err(Error::new("worker-timeout must be positive"));
         }
         config.coordinator.worker_timeout = Some(worker_timeout.to_string());
+        for source in &mut config.coordinator.priority_sources {
+            let resolved = resolve_config_path(source, &config_path)?;
+            // Jobs name their source without symlinks.
+            let real = paths::resolve_symlinks(&resolved);
+            let directory = real.unwrap_or_else(|_| paths::clean(&resolved));
+            *source = directory.to_string_lossy().into_owned();
+        }
         let configured = |flag: &str, value: &str, current: PathBuf| -> Result<PathBuf> {
             if value.is_empty() || parsed.changed(flag) {
                 return Ok(current);
@@ -105,4 +112,31 @@ fn absolute(path: &Path) -> Result<PathBuf> {
         return Err(Error::new("service paths must be nonempty"));
     }
     paths::absolute(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::args::Value;
+    use std::{collections::HashMap, fs, os::unix::fs::symlink};
+
+    #[test]
+    fn priority_sources_name_real_directories_beside_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir(root.join("real")).unwrap();
+        symlink(root.join("real"), root.join("link")).unwrap();
+        let config = root.join("relay-jobs.toml");
+        let text = "[coordinator]\npriority_sources = [\"link\", \"./later/\", \"/deploy\"]\n";
+        fs::write(&config, text).unwrap();
+        let parsed = Parsed {
+            path: vec!["coordinator".into(), "serve".into()],
+            flags: HashMap::from([("config".into(), Value::Text(config.into()))]),
+            operands: Vec::new(),
+        };
+        let settings = Settings::resolve(&parsed).unwrap();
+        let want = [root.join("real"), root.join("later"), "/deploy".into()];
+        let sources = settings.config.coordinator.priority_sources;
+        assert_eq!(sources.iter().map(Path::new).collect::<Vec<_>>(), want);
+    }
 }
