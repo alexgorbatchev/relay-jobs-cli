@@ -427,6 +427,46 @@ fn replying(status: u16, body: Value) -> Handler {
 }
 
 #[test]
+fn folders_that_hold_the_home_directory_are_never_uploaded() {
+    let cli = Cli::new();
+    let home = std::fs::canonicalize(cli.home.path()).unwrap();
+    let parent = home.parent().unwrap().to_str().unwrap();
+    let socket = cli.path("absent.sock");
+    let socket = socket.to_str().unwrap();
+    std::os::unix::fs::symlink(&home, cli.path("alias")).unwrap();
+    let alias = cli.path("alias");
+    let alias = alias.to_str().unwrap();
+    std::fs::write(
+        cli.path("relay-jobs.toml"),
+        "[jobs.check]\ncommand = [\"true\"]\n",
+    )
+    .unwrap();
+    for args in [
+        vec!["job", "exec", "--", "true"],
+        vec!["job", "exec", "--unavailable", "local", "--", "true"],
+        vec!["job", "exec", "--source", parent, "--", "true"],
+        vec!["job", "exec", "--source", "/", "--", "true"],
+        vec!["job", "exec", "--source", alias, "--", "true"],
+        vec!["job", "run", "check"],
+    ] {
+        let output = cli.run(&[&["--socket", socket], args.as_slice()].concat());
+        assert_eq!(code(&output), 1, "{args:?}");
+        assert!(
+            err(&output).contains("contains your home directory"),
+            "{args:?}: {output:?}"
+        );
+    }
+    // A project inside the home directory is submitted as usual.
+    std::fs::create_dir(cli.path("project")).unwrap();
+    let project = cli.path("project");
+    let project = project.to_str().unwrap();
+    let output = cli.run(&[
+        "--socket", socket, "job", "exec", "--source", project, "--", "true",
+    ]);
+    assert!(err(&output).contains("was not submitted"), "{output:?}");
+}
+
+#[test]
 fn submission_failures_say_whether_anything_was_sent() {
     let cli = Cli::new();
     let source = Source::new();

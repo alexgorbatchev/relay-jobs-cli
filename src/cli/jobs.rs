@@ -28,10 +28,27 @@ fn lossy(text: &OsString) -> String {
     text.to_string_lossy().into_owned()
 }
 
+/// A source is uploaded whole, so one holding the home directory would copy
+/// the user's keys and settings to a worker.
+fn refuse_home(source: &Path) -> Result<()> {
+    // Without a home directory there is nothing to compare against.
+    let Ok(home) = paths::home().and_then(|home| paths::resolve_symlinks(&home)) else {
+        return Ok(());
+    };
+    if home.starts_with(source) {
+        return Err(Error::new(format!(
+            "source {} contains your home directory; run from a project directory or pass --source",
+            source.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Builds the request a submission asks for.
 fn request(parsed: &Parsed, named: bool) -> Result<Request> {
     let source = parsed.text("source").unwrap_or(".".as_ref());
     let source = paths::resolve_symlinks(&paths::absolute(Path::new(source))?)?;
+    refuse_home(&source)?;
     let mut spec = Spec {
         command: parsed.operands.iter().map(lossy).collect(),
         ..Spec::default()

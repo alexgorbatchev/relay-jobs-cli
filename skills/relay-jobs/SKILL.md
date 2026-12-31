@@ -87,7 +87,7 @@ Submit literal arguments after `--`. The client generates the ID first and print
 
 | Flag | Type | Default | Purpose |
 | --- | --- | --- | --- |
-| `--source` | string | . | Source directory, including dirty and untracked files. |
+| `--source` | string | . | Source directory, including dirty and untracked files. The home directory and any directory containing it are refused. |
 | `--id` | string | empty | Reuse a 32-character lowercase hex ID with the identical request to reconcile. |
 | `--unavailable` | string | fail | `fail`, or `local` fallback before execution submission. |
 | `--detach` | bool | false | Print a receipt and return without following. |
