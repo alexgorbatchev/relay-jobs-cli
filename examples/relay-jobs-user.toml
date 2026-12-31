@@ -32,3 +32,5 @@ name = "linux"
 host = "build-worker"
 socket = "/home/runner/.local/state/relay-jobs-worker/worker.sock"
 labels = ["linux", "amd64"]
+# Optional: leave this worker alone while 15-second host CPU usage is at or above this percentage (1-100).
+# max_cpu_percent = 80

@@ -397,7 +397,11 @@ impl Coordinator {
                         continue;
                     }
                     seen.answered(name);
-                    let full = health.busy >= health.slots;
+                    let over_cpu = transport
+                        .config
+                        .max_cpu_percent
+                        .is_some_and(|limit| health.cpu_percent.is_some_and(|cpu| cpu >= limit));
+                    let full = health.busy >= health.slots || over_cpu;
                     transport.note_occupancy(record.id(), priority, full);
                     if full || !transport.has_turn(record.id()) {
                         busy = true;

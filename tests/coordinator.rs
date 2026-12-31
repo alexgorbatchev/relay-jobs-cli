@@ -2062,6 +2062,121 @@ fn candidates_rank_cpu_then_warmth_occupancy_and_name() {
 }
 
 #[test]
+fn candidates_skip_workers_at_or_above_max_cpu_percent() {
+    let health = |cpu_percent| Health {
+        protocol: PROTOCOL,
+        slots: 2,
+        warm: false,
+        busy: 0,
+        cpu_percent,
+        ..Health::default()
+    };
+    let endpoints = [
+        ("over", Some(75), Some(75)),
+        ("hot", Some(95), Some(80)),
+        ("under", Some(74), Some(75)),
+        ("unknown", None, Some(75)),
+        ("uncapped", Some(99), None),
+    ]
+    .into_iter()
+    .map(|(name, cpu, limit)| {
+        let endpoint = Endpoint::new(slow(Duration::ZERO, health(cpu)));
+        let mut config = worker_config(name, &endpoint.socket_text(), &[]);
+        config.max_cpu_percent = limit;
+        (endpoint, config)
+    })
+    .collect::<Vec<_>>();
+    let dir = scratch();
+    let coordinator = coordinator_with(
+        &dir.path().join("state"),
+        &Config {
+            coordinator: relay_jobs::job::config::CoordinatorSettings {
+                worker_timeout: Some("30s".into()),
+                ..Default::default()
+            },
+            ..workers_config(endpoints.iter().map(|(_, cfg)| cfg.clone()).collect())
+        },
+        BINARY,
+        Retention::default(),
+    );
+    let source = Source::new();
+    let record = Record {
+        request: source.request(&["true"]),
+        ..Record::default()
+    };
+    let (candidates, busy) =
+        block_on(coordinator.candidates(&background(), &record, &mut Seen::default())).unwrap();
+    assert!(busy);
+    let names: Vec<_> = candidates
+        .iter()
+        .map(|candidate| candidate.transport.config.name.as_str())
+        .collect();
+    assert_eq!(names, ["uncapped", "under", "unknown"]);
+
+    // When every matching worker is over its CPU limit, the job stays queued rather than failing.
+    let mut only_hot = worker_config("hot", &endpoints[1].0.socket_text(), &[]);
+    only_hot.max_cpu_percent = Some(80);
+    let single = coordinator_with(
+        &dir.path().join("state-single"),
+        &Config {
+            coordinator: relay_jobs::job::config::CoordinatorSettings {
+                worker_timeout: Some("30s".into()),
+                ..Default::default()
+            },
+            ..workers_config(vec![only_hot])
+        },
+        BINARY,
+        Retention::default(),
+    );
+    let (candidates, busy) =
+        block_on(single.candidates(&background(), &record, &mut Seen::default())).unwrap();
+    assert!(candidates.is_empty());
+    assert!(busy);
+}
+
+#[test]
+fn job_waits_while_worker_is_over_max_cpu_percent_and_starts_once_quiet() {
+    let cpu = Arc::new(std::sync::atomic::AtomicU8::new(92));
+    let reserved = Arc::new(Mutex::new(Vec::<String>::new()));
+    let endpoint = Endpoint::new({
+        let (cpu, reserved) = (cpu.clone(), reserved.clone());
+        Arc::new(move |request| {
+            if request.path == "/health" {
+                return Response::json(&Health {
+                    protocol: PROTOCOL,
+                    slots: 2,
+                    busy: 0,
+                    warm: false,
+                    cpu_percent: Some(cpu.load(Ordering::SeqCst)),
+                    ..Health::default()
+                });
+            }
+            let asked = request.decode::<Request>().unwrap();
+            reserved.lock().unwrap().push(asked.id);
+            Response::failure(400, "reserved")
+        })
+    });
+    let dir = scratch();
+    let mut cfg = worker_config("worker", &endpoint.socket_text(), &[]);
+    cfg.max_cpu_percent = Some(75);
+    let coordinator = coordinator_with(
+        &dir.path().join("state"),
+        &workers_config(vec![cfg]),
+        BINARY,
+        Retention::default(),
+    );
+    let source = Source::new();
+    let request = source.request(&["true"]);
+    block_on(coordinator.submit(&coordinator.context, &request)).unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(coordinator.store.get(&request.id).unwrap().state, "queued");
+    assert!(reserved.lock().unwrap().is_empty());
+    cpu.store(60, Ordering::SeqCst);
+    wait(|| coordinator.store.get(&request.id), &["failed"]);
+    assert_eq!(*reserved.lock().unwrap(), [request.id]);
+}
+
+#[test]
 fn services_run_until_stopped_and_refuse_a_second_instance() {
     let dir = scratch();
     let coordinator = coordinator(&dir.path().join("state"), vec![]);

@@ -4,7 +4,7 @@ description: Use when submitting remote commands, configuring workers, retrievin
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-22 22:15
-  last_modified: 2026-12-31 08:45
+  last_modified: 2026-12-31 10:48
   status: current
 ---
 
@@ -35,9 +35,10 @@ name = "build"
 host = "build-worker"            # SSH alias with keys and trusted host key; omit for a local worker socket
 socket = "/home/runner/.local/state/relay-jobs-worker/worker.sock"
 labels = ["linux"]
+max_cpu_percent = 80             # Optional (1–100): leave worker alone while 15-second CPU use is at or above this limit
 ```
 
-Optional tables: `[paths]` (`state`, `cache`, `socket`), `[worker]` (positive `slots`, `docker_socket`), `[coordinator]` (`worker_timeout`, default `"1s"`; `priority_sources`, a list of directories, default empty), `[retention]` (`logs`, `partials`, `workspaces`, `interval`). Unknown keys and invalid values fail; services reread TOML on restart. Worker names are unique and `local` is reserved for fallback. Among matching workers with free slots, scheduling prefers lower 15-second CPU use in 10-point bands (only when every candidate reports it), then warm workspaces, fewer occupied slots, then name. Jobs whose source is a `priority_sources` directory or below one wait ahead of all others for the next free slot; running jobs are never stopped, and only the coordinator's TOML grants this. Authentication, host-key, protocol and missing-tool errors need configuration repair. For mixed operating systems, set `--platform` on platform-dependent jobs and exclude host-built dependencies.
+Optional tables: `[paths]` (`state`, `cache`, `socket`), `[worker]` (positive `slots`, `docker_socket`), `[coordinator]` (`worker_timeout`, default `"1s"`; `priority_sources`, a list of directories, default empty), `[retention]` (`logs`, `partials`, `workspaces`, `interval`). Unknown keys and invalid values fail; services reread TOML on restart. Worker names are unique and `local` is reserved for fallback. Among matching workers with free slots, scheduling skips any worker whose 15-second CPU use is at or above its optional `max_cpu_percent` (keeping jobs queued until usage drops or another worker is free) and prefers lower 15-second CPU use in 10-point bands (only when every candidate reports it), then warm workspaces, fewer occupied slots, then name. Jobs whose source is a `priority_sources` directory or below one wait ahead of all others for the next free slot; running jobs are never stopped, and only the coordinator's TOML grants this. Authentication, host-key, protocol and missing-tool errors need configuration repair. For mixed operating systems, set `--platform` on platform-dependent jobs and exclude host-built dependencies.
 
 | Flag | Type | Default | Purpose |
 | --- | --- | --- | --- |

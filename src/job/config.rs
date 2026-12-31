@@ -22,6 +22,9 @@ pub struct WorkerConfig {
     pub socket: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
+    /// Skip assigning new jobs when 15-second host CPU usage is at or above this percentage (1..=100).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_cpu_percent: Option<u8>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -178,6 +181,7 @@ impl Shaped for Config {
                 ("host", Shape::Leaf),
                 ("socket", Shape::Leaf),
                 ("labels", Shape::List(&Shape::Leaf)),
+                ("max_cpu_percent", Shape::Leaf),
             ])),
         ),
     ]);
@@ -230,6 +234,15 @@ pub fn read_config(path: &Path) -> Result<Config> {
                 worker.name
             )));
         }
+        if worker
+            .max_cpu_percent
+            .is_some_and(|limit| limit == 0 || limit > 100)
+        {
+            return Err(Error::new(format!(
+                "worker {:?} max_cpu_percent must be between 1 and 100",
+                worker.name
+            )));
+        }
     }
     Ok(config)
 }
@@ -272,7 +285,8 @@ mod tests {
             "[paths]\nstate = \"state\"\ncache = \"~/cache\"\n[worker]\nslots = 3\n\
              [retention]\nlogs = \"24h\"\npartials = \"30m\"\nworkspaces = \"0\"\ninterval = \"30m\"\n\
              [[workers]]\nname = \"linux\"\nhost = \"builder\"\n\
-             socket = \"/run/user/1000/worker.sock\"\nlabels = [\"linux\", \"amd64\"]\n",
+             socket = \"/run/user/1000/worker.sock\"\nlabels = [\"linux\", \"amd64\"]\n\
+             max_cpu_percent = 80\n",
         )
         .unwrap();
         let config = read_config(&path).unwrap();
@@ -282,6 +296,7 @@ mod tests {
         assert_eq!(retention.workspaces, Span::ZERO);
         assert_eq!(config.worker.slots, Some(3));
         assert_eq!(config.workers[0].host, "builder");
+        assert_eq!(config.workers[0].max_cpu_percent, Some(80));
         assert_eq!(config.coordinator.timeout().unwrap(), Span::from_secs(1));
         for text in [
             "[coordinator]\nworker_timeout = \"0\"",
@@ -306,6 +321,10 @@ mod tests {
             "[[workers]]\nname = \"x\"\nsocket = \"relative\"",
             "[[workers]]\nname = \"x y\"\nsocket = \"/a\"",
             "[[workers]]\nname = \"x\"\nsocket = \"/a\"\n[[workers]]\nname = \"x\"\nsocket = \"/b\"",
+            "[[workers]]\nname = \"x\"\nsocket = \"/a\"\nmax_cpu_percent = 0",
+            "[[workers]]\nname = \"x\"\nsocket = \"/a\"\nmax_cpu_percent = 101",
+            "[[workers]]\nname = \"x\"\nsocket = \"/a\"\nmax_cpu_percent = -1",
+            "[[workers]]\nname = \"x\"\nsocket = \"/a\"\nmax_cpu_percent = \"80\"",
         ] {
             fs::write(&path, text).unwrap();
             assert!(read_config(&path).is_err(), "accepted {text}");
