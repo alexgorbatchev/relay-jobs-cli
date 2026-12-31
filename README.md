@@ -218,7 +218,7 @@ relay-jobs coordinator resume
 settled. Running commands continue on their workers. Submissions while paused
 receive job IDs and stay queued. The pause survives a coordinator restart, so
 check that workers are reachable and run the expected protocol before resuming.
-Clients following output can reconnect by job ID after the coordinator is back.
+A following client waits up to 60s for each reply. Clients following output can reconnect by job ID after the coordinator is back.
 
 Run `relay-jobs service upgrade` from the newly installed executable to update
 standard Relay Jobs services on this host. Add `--detach` in package install

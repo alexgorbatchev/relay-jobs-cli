@@ -4,7 +4,7 @@ description: Use when submitting remote commands, configuring workers, retrievin
 author: alexgorbatchev
 metadata:
   created_on: 2026-10-22 22:15
-  last_modified: 2026-12-31 08:10
+  last_modified: 2026-12-31 08:45
   status: current
 ---
 
@@ -99,7 +99,7 @@ Submit literal arguments after `--`. The client generates the ID first and print
 | `--labels` | string | empty | Comma-separated required worker labels; repeatable. |
 | `--env` | string | empty | Repeat `KEY=VALUE` for the command environment. |
 
-Sync checksums files, updates modes and deletes removed files; `.git/` is always excluded, and dependency/cache exclusions are yours to list. Sources are not snapshotted, so keep them stable during sync. Each source directory has its own workspace. Following keeps stdout and stderr separate with no cross-stream ordering. Exit status is the command's, 130 when canceled, 125 for infrastructure failure or lost execution, 1 for CLI/API errors. SIGINT/SIGTERM/SIGHUP request cancellation; detached jobs continue after the client exits. Drain running jobs before upgrading the CLI, coordinator and workers together.
+Sync checksums files, updates modes and deletes removed files; `.git/` is always excluded, and dependency/cache exclusions are yours to list. Sources are not snapshotted, so keep them stable during sync. Each source directory has its own workspace. Following keeps stdout and stderr separate with no cross-stream ordering, and waits up to 60s for each coordinator reply. Exit status is the command's, 130 when canceled, 125 for infrastructure failure or lost execution, 1 for CLI/API errors. SIGINT/SIGTERM/SIGHUP request cancellation; detached jobs continue after the client exits. Drain running jobs before upgrading the CLI, coordinator and workers together.
 
 ## `relay-jobs job run <name>`
 

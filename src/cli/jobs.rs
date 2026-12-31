@@ -8,8 +8,8 @@ use crate::{
         config::Project,
         logs::STREAMS,
         model::{
-            CANCEL_TIMEOUT, CANCELED_EXIT, CONNECT_TIMEOUT, ORIGIN, POLL_INTERVAL, Record, Request,
-            Spec, Summary, WorkerReceipt, new_id,
+            CANCEL_TIMEOUT, CANCELED_EXIT, CONNECT_TIMEOUT, FOLLOW_TIMEOUT, ORIGIN, POLL_INTERVAL,
+            Record, Request, Spec, Summary, WorkerReceipt, new_id,
         },
         rpc::{LOG_CHUNK, Rpc},
     },
@@ -214,7 +214,7 @@ pub fn workers(session: &mut Session, parsed: &Parsed) -> Result<()> {
 /// Copies a job's output until it ends, or only what exists now. Interrupting
 /// a follower that waits cancels its job.
 fn follow(session: &mut Session, rpc: &Rpc, id: &str, wait: bool) -> Result<()> {
-    let result = copy_output(session, rpc, id, wait);
+    let result = copy_output(session, &rpc.limited(FOLLOW_TIMEOUT), id, wait);
     if !wait || session.context.error().is_none() {
         return result;
     }

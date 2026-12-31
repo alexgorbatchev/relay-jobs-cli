@@ -340,6 +340,28 @@ fn interrupting_a_follower_cancels_its_job() {
 }
 
 #[test]
+fn following_outlasts_a_slow_reply() {
+    let mut record = receipt("a", "succeeded", Timestamp::default(), Timestamp::default());
+    record.exit_code = 0;
+    let id = record.id().to_owned();
+    // Longer than the limit on ordinary requests, as a loaded machine can be.
+    let slow = Endpoint::new(Arc::new(move |request| {
+        if request.path.ends_with("/log") {
+            let mut log = Response::empty(200);
+            log.headers.push(("X-Log-Size", "0".into()));
+            log
+        } else {
+            std::thread::sleep(Duration::from_secs(3));
+            Response::json(&record)
+        }
+    }));
+    let cli = Cli::new();
+    let socket = slow.socket_text();
+    let output = cli.run(&["job", "logs", &id, "--follow", "--socket", &socket]);
+    assert_run(&output, 0, "", "");
+}
+
+#[test]
 fn following_prints_large_output_and_reports_lost_connections() {
     let worker = test_worker(1);
     let source = Source::new();

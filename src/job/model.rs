@@ -38,6 +38,9 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(25);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const WORKER_TIMEOUT: Duration = Duration::from_secs(1);
 pub const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one reply may take while following a job. Giving up leaves the job
+/// running unwatched, and a loaded machine can take far longer than usual.
+pub const FOLLOW_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Paths {
