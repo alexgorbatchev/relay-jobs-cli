@@ -681,7 +681,8 @@ impl Coordinator {
         } else if let Some(worker) = self.find_worker(&record.worker) {
             match worker.connected(context).await {
                 Ok(rpc) => {
-                    rpc.limited(CANCEL_TIMEOUT)
+                    // A worker given longer for its other requests gets as long here.
+                    rpc.limited(CANCEL_TIMEOUT.max(worker.request_limit))
                         .notify(context, &format!("/jobs/{id}/cancel"))
                         .await
                 }
