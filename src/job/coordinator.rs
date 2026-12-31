@@ -427,10 +427,7 @@ impl Coordinator {
                 .cmp(&rank(&b.health))
                 .then_with(|| a.transport.config.name.cmp(&b.transport.config.name))
         });
-        if available.is_empty()
-            && !misconfigured.is_empty()
-            && !(spec.docker_image.is_some() && busy)
-        {
+        if available.is_empty() && !misconfigured.is_empty() && !busy {
             return Err(Error::new(format!(
                 "worker configuration: {}",
                 misconfigured.join("; ")

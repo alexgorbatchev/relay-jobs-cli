@@ -668,6 +668,64 @@ fn ssh_configuration_failures_never_run_locally() {
 }
 
 #[test]
+fn misconfigured_worker_does_not_fail_job_waiting_on_busy_worker() {
+    let dir = scratch();
+    let busy_api = Endpoint::new(slow(
+        Duration::ZERO,
+        Health {
+            protocol: PROTOCOL,
+            platform: "linux".into(),
+            slots: 1,
+            busy: 1,
+            ..Health::default()
+        },
+    ));
+    let mut bad = worker_config("bad", "/missing", &[]);
+    bad.host = "builder".into();
+    let tools = dir.path().join("tools");
+    fs::create_dir(&tools).unwrap();
+    write_tool(
+        &tools.join("ssh"),
+        "#!/bin/sh\necho 'Permission denied (publickey).' >&2\nexit 255\n",
+    );
+    let paths = relay_jobs::job::model::Paths {
+        state: dir.path().join("state"),
+        ..Default::default()
+    };
+    let coordinator = Arc::new(coordinator::Coordinator::new(
+        &paths,
+        &workers_config(vec![
+            worker_config("busy", &busy_api.socket_text(), &[]),
+            bad,
+        ]),
+        BINARY.into(),
+        Retention::default(),
+        prepend(&tools, &relay_jobs::paths::search_path()),
+    ));
+    let source = Source::new();
+    let mut record = Record {
+        request: source.request(&["true"]),
+        ..Record::default()
+    };
+    record.request.spec.platform = Some("linux".into());
+    let (options, busy) =
+        block_on(coordinator.candidates(&background(), &record, &mut Seen::default())).unwrap();
+    assert!(options.is_empty());
+    assert!(busy);
+
+    // When no matching worker is busy, the misconfiguration still fails the job.
+    record.request.spec.platform = Some("macos".into());
+    let error = block_on(coordinator.candidates(&background(), &record, &mut Seen::default()))
+        .err()
+        .expect("expected worker configuration error");
+    assert_eq!(
+        error.message(),
+        "worker configuration: SSH configuration: Permission denied (publickey)."
+    );
+    coordinator.close();
+}
+
+#[test]
 fn the_api_validates_and_reports() {
     let worker = test_worker(1);
     let worker_api = Endpoint::worker(&worker);
