@@ -23,7 +23,7 @@ use relay_jobs::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    os::unix::fs::symlink,
+    os::unix::fs::{PermissionsExt, symlink},
     path::Path,
     sync::{
         Arc,
@@ -638,6 +638,66 @@ fn workspace_removal_stays_inside_the_cache() {
     fs::write(&file, "").unwrap();
     let broken = Worker::new(empty.store.clone(), file, BINARY.into(), 1);
     assert!(broken.clean_workspaces(&background(), now()).1.is_err());
+}
+
+#[test]
+fn workspace_cleanup_removes_readonly_trees_without_touching_symlink_targets() {
+    let worker = test_worker(1);
+    let source = Source::new();
+    let record = retained(&worker, &source, "succeeded", 40 * DAY);
+    let outside = scratch();
+    let external = outside.path().join("external");
+    fs::create_dir(&external).unwrap();
+    let keep = external.join("keep");
+    fs::write(&keep, "keep").unwrap();
+    fs::set_permissions(&external, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let workspace = Path::new(&record.workspace);
+    let readonly = workspace.join("readonly");
+    let nested = readonly.join("nested");
+    let locked = readonly.join("locked");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(nested.join("file"), "data").unwrap();
+    fs::write(locked.join("hidden"), "data").unwrap();
+    symlink(&external, readonly.join("link")).unwrap();
+    fs::set_permissions(nested.join("file"), fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&nested, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(&readonly, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let (removed, outcome) = worker.clean_workspaces(&background(), now());
+    outcome.unwrap();
+    assert_eq!(removed, 1);
+    assert_exists(workspace, false);
+    assert_exists(&keep, true);
+    assert_eq!(
+        fs::metadata(&external).unwrap().permissions().mode() & 0o777,
+        0o555
+    );
+    fs::set_permissions(&external, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Explicit --workspace-dir cleanup also removes read-only subtrees.
+    let explicit_source = Source::new();
+    let explicit = retained(&worker, &explicit_source, "succeeded", HOUR);
+    let endpoint = Endpoint::worker(&worker);
+    let rpc = patient_rpc(&endpoint.socket);
+    let target = Path::new(&explicit.workspace).join("target");
+    let sub = target.join("readonly");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("artifact"), "abc").unwrap();
+    fs::set_permissions(sub.join("artifact"), fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
+    let path = format!("/jobs/{}/cleanup", explicit.id());
+    let input = json!({
+        "source": explicit.request.source,
+        "cleanup": {"workspace_dir": "target", "apply": true}
+    });
+    let counts: Value = rpc
+        .call(&background(), Method::POST, &path, Some(&input))
+        .unwrap();
+    assert_eq!(counts, json!({"files": 1, "directories": 2, "bytes": 3}));
+    assert_exists(&target, false);
 }
 
 #[test]

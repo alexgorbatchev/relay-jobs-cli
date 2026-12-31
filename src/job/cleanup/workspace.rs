@@ -6,11 +6,12 @@ use crate::{
     error::{Error, Result},
     job::{
         model::{Record, new_id, workspace_key},
+        retention::remove_detached_tree,
         worker::Worker,
     },
 };
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, renameat, statat};
-use std::{fs, io, os::fd::OwnedFd, path::Path};
+use std::{io, os::fd::OwnedFd, path::Path};
 
 const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -69,9 +70,7 @@ impl Worker {
                 .map_err(|error| Error::path("detach", Path::new(dir), &error.into()))?;
             drop(guard);
             let path = root.join(detached);
-            if let Err(error) = fs::remove_dir_all(&path)
-                && error.kind() != io::ErrorKind::NotFound
-            {
+            if let Err(error) = remove_detached_tree(&path) {
                 return Err(Error::path("remove", &path, &error));
             }
         }

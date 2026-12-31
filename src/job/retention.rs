@@ -19,6 +19,7 @@ use crate::{
 use std::{
     collections::BTreeMap,
     fs, io,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -285,18 +286,23 @@ impl Worker {
             Err(error) => return (0, Err(error)),
         };
         let mut removed = 0;
+        let mut first_error = None;
         for path in detached {
             if let Err(error) = context.check() {
                 return (removed, Err(error));
             }
             // Removal never follows symlinks out of the detached tree.
-            match fs::remove_dir_all(&path) {
+            match remove_detached_tree(&path) {
                 Ok(()) => removed += 1,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return (removed, Err(Error::path("unlinkat", &path, &error))),
+                Err(error) => {
+                    first_error.get_or_insert_with(|| Error::path("unlinkat", &path, &error));
+                }
             }
         }
-        (removed, Ok(()))
+        match first_error {
+            Some(error) => (removed, Err(error)),
+            None => (removed, Ok(())),
+        }
     }
 
     fn detach_workspaces(&self, context: &Context, root: &Path, now: Timestamp) -> Result<()> {
@@ -383,4 +389,49 @@ fn detached_workspaces(root: &Path) -> Result<Vec<PathBuf>> {
     }
     detached.sort_unstable();
     Ok(detached)
+}
+
+/// Removes a detached workspace tree, making read-only directories inside it
+/// writable without following symlinks.
+pub(super) fn remove_detached_tree(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            make_tree_writable(path)?;
+            match fs::remove_dir_all(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn make_tree_writable(path: &Path) -> io::Result<()> {
+    let info = fs::symlink_metadata(path)?;
+    if !info.is_dir() {
+        return Ok(());
+    }
+    ensure_writable(path, info.permissions().mode())?;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let child = entry?.path();
+            let meta = fs::symlink_metadata(&child)?;
+            if meta.is_dir() {
+                ensure_writable(&child, meta.permissions().mode())?;
+                stack.push(child);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_writable(path: &Path, mode: u32) -> io::Result<()> {
+    if mode & 0o700 != 0o700 {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    Ok(())
 }
