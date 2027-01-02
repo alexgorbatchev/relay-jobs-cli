@@ -88,6 +88,6 @@ The CLI is the primary deliverable, so `run` and `run-ai` invoke it.
 
 ## Publication limits
 
-- Publishing a release requires explicit user authorization for that release. This is stricter than the shared release policy and takes precedence over it.
+- Release without asking once a user-visible change is on `main` and its checks pass. An explicit limit such as "do not release", and review-only work, still apply.
 - Keep binaries, caches, coverage, job state, credentials, and environment files out of Git.
 - This repository is public. Never publish private internal domains, host identities, network addresses, or source history. Use generic examples and a fresh repository history.
